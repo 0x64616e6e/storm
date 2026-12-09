@@ -83,3 +83,7 @@ Operations: mount, unmount, ZFS snapshot (optionally recursive), start a
 scrub. Formatting, partitioning, fstab editing and every destructive operation
 are not implemented yet; the plan format already carries the typed
 confirmation they will need.
+
+## License
+
+BSD 2-Clause; see [LICENSE](LICENSE).

@@ -1,0 +1,44 @@
+#pragma once
+
+#include "rawinputs.h"
+#include "topology.h"
+
+#include <QMap>
+
+namespace storm {
+
+struct GeomProvider {
+    QString id, name, mode;
+    QStringList aliases;
+    qint64 mediasize = 0, sectorsize = 0, stripesize = 0, stripeoffset = 0;
+    QMap<QString, QString> config;
+};
+struct GeomConsumer {
+    QString providerRef, mode;
+};
+struct GeomGeom {
+    QString name;
+    QMap<QString, QString> config;
+    QVector<GeomConsumer> consumers;
+    QVector<GeomProvider> providers;
+};
+struct GeomClass {
+    QString name;
+    QVector<GeomGeom> geoms;
+};
+
+QVector<GeomClass> parseGeomXml(const QString &xml, QString *error = nullptr);
+
+// device name -> transport ("SATA", "USB", ...), from `camcontrol devlist -v`.
+QHash<QString, QString> parseCamDevlist(const QString &text);
+// Best guess from the driver name alone; clearly weaker than CAM data.
+QString guessTransport(const QString &diskName, const QString &descr);
+
+// Health objects: {status: ok|warning|failing|unknown, source, reason, ...metrics}
+QJsonObject unknownHealth(const QString &reason);
+QJsonObject parseSmartctlJson(const QByteArray &json);
+QJsonObject parseNvmeHealthLog(const QString &text);  // nvmecontrol logpage -p 2
+
+Topology buildTopology(const RawInputs &in);
+
+}  // namespace storm

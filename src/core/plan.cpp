@@ -1,0 +1,410 @@
+#include "plan.h"
+
+#include "capabilities.h"
+#include "format.h"
+
+#include <QRegularExpression>
+
+namespace storm {
+
+// ---- JSON ------------------------------------------------------------------
+
+static QJsonArray toArray(const QStringList &l) { return QJsonArray::fromStringList(l); }
+static QStringList toList(const QJsonValue &v)
+{
+    QStringList l;
+    for (const QJsonValue &i : v.toArray())
+        l << i.toString();
+    return l;
+}
+
+QJsonObject Plan::toJson() const
+{
+    QJsonArray fs, ss;
+    for (const Fact &f : facts)
+        fs.append(QJsonArray{f.label, f.value});
+    for (const Step &s : steps)
+        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}});
+    QJsonObject fp;
+    for (auto i = fingerprints.begin(); i != fingerprints.end(); ++i)
+        fp[i.key()] = i.value();
+    return {{"id", id}, {"op", op}, {"target", target}, {"title", title}, {"params", params},
+            {"danger", static_cast<int>(danger)}, {"facts", fs}, {"changes", toArray(changes)},
+            {"affected", toArray(affected)}, {"warnings", toArray(warnings)},
+            {"blockers", toArray(blockers)}, {"steps", ss}, {"confirmPrompt", confirmPrompt},
+            {"confirmToken", confirmToken}, {"fingerprints", fp}, {"locks", toArray(locks)},
+            {"generation", static_cast<qint64>(generation)}, {"requestedBy", requestedBy},
+            {"created", created.toString(Qt::ISODate)}};
+}
+
+Plan Plan::fromJson(const QJsonObject &o)
+{
+    Plan p;
+    p.id = o["id"].toString();
+    p.op = o["op"].toString();
+    p.target = o["target"].toString();
+    p.title = o["title"].toString();
+    p.params = o["params"].toObject();
+    p.danger = static_cast<Danger>(o["danger"].toInt());
+    for (const QJsonValue &f : o["facts"].toArray())
+        p.facts.push_back({f.toArray().at(0).toString(), f.toArray().at(1).toString()});
+    p.changes = toList(o["changes"]);
+    p.affected = toList(o["affected"]);
+    p.warnings = toList(o["warnings"]);
+    p.blockers = toList(o["blockers"]);
+    for (const QJsonValue &s : o["steps"].toArray())
+        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true)});
+    p.confirmPrompt = o["confirmPrompt"].toString();
+    p.confirmToken = o["confirmToken"].toString();
+    const QJsonObject fp = o["fingerprints"].toObject();
+    for (auto i = fp.begin(); i != fp.end(); ++i)
+        p.fingerprints[i.key()] = i.value().toString();
+    p.locks = toList(o["locks"]);
+    p.generation = static_cast<quint64>(o["generation"].toDouble());
+    p.requestedBy = o["requestedBy"].toString();
+    p.created = QDateTime::fromString(o["created"].toString(), Qt::ISODate);
+    return p;
+}
+
+// ---- Helpers ---------------------------------------------------------------
+
+namespace {
+
+// Filesystems the base system can mount directly with mount -t.
+const QStringList kNativeFs{"ufs", "msdosfs", "ext2fs", "cd9660", "udf"};
+
+bool isProvider(const Node &n)
+{
+    return n.kind == "disk" || n.kind == "partition" || n.kind == "label" || n.kind == "geom";
+}
+
+QStringList names(const Topology &t, const QStringList &ids)
+{
+    QStringList out;
+    for (const QString &i : ids)
+        out << t.node(i)->name;
+    return out;
+}
+
+// Why a provider cannot be mounted right now; empty when it can.
+QString providerMountObstacle(const Topology &t, const Node &n)
+{
+    const QStringList mounted = mountsOf(t, n.id);
+    if (!mounted.isEmpty())
+        return QStringLiteral("Already mounted at %1.").arg(names(t, mounted).join(", "));
+    const QString c = contentOf(t, n.id);
+    if (c == "zfs-member")
+        return "This provider belongs to a ZFS pool; mount its datasets instead.";
+    if (c == "swap")
+        return "This provider is swap space, not a filesystem.";
+    if (c.isEmpty()) {
+        if (n.attrs.value("table").isObject())
+            return "This device holds a partition table; mount one of its partitions.";
+        const bool priv = t.node("meta:discovery") && t.node("meta:discovery")->attrs.value("privileged").toBool();
+        return priv ? QStringLiteral("No recognised filesystem on this provider.")
+                    : QStringLiteral("Filesystem unknown: signatures can only be probed by the privileged stormd service.");
+    }
+    if (c == "ntfs")
+        return "NTFS needs ntfs-3g (pkg install fusefs-ntfs); mounting it through STORM is not supported yet.";
+    if (!kNativeFs.contains(c))
+        return QStringLiteral("STORM cannot mount '%1' filesystems yet.").arg(c);
+    return {};
+}
+
+QString datasetMountObstacle(const Node &n)
+{
+    if (n.str("type") != "filesystem")
+        return "Volumes are not mounted directly.";
+    if (n.str("mounted") == "yes")
+        return QStringLiteral("Already mounted at %1.").arg(n.str("mountpoint"));
+    if (n.str("canmount") == "off")
+        return "The dataset has canmount=off.";
+    const QString mp = n.str("mountpoint");
+    if (mp == "none" || mp == "legacy" || mp == "-")
+        return QStringLiteral("The dataset's mountpoint is '%1'; set a mountpoint first.").arg(mp);
+    return {};
+}
+
+QString unmountObstacle(const Topology &t, const Node &mount)
+{
+    if (mount.name == "/")
+        return "The root filesystem cannot be unmounted.";
+    QStringList children;
+    for (const QString &a : t.above(mount.id))
+        if (t.node(a)->kind == "mount")
+            children << t.node(a)->name;
+    if (!children.isEmpty())
+        return QStringLiteral("Unmount %1 first: mounted below %2.").arg(children.join(", "), mount.name);
+    return {};
+}
+
+QString scrubObstacle(const Node &pool)
+{
+    const QString st = pool.str("state");
+    if (st != "ONLINE" && st != "DEGRADED")
+        return QStringLiteral("Pool is %1; it cannot be scrubbed in this state.").arg(st);
+    const QJsonObject scan = pool.attrs.value("scan").toObject();
+    if (scan.value("state").toString() == "SCANNING")
+        return QStringLiteral("A %1 is already in progress on this pool.").arg(scan.value("function").toString().toLower());
+    return {};
+}
+
+QStringList descendants(const Topology &t, const QString &dataset)
+{
+    QStringList out{dataset};
+    for (int i = 0; i < out.size(); ++i)
+        for (const QString &a : t.above(out[i]))
+            if (t.node(a)->kind == "dataset" && t.relation(out[i], a) == "child")
+                out << a;
+    return out;
+}
+
+void describeBacking(const Topology &t, const QString &id, Plan &p)
+{
+    for (const QString &d : rootDisks(t, id)) {
+        const Node *n = t.node(d);
+        QString v = n->name;
+        if (!n->str("descr").isEmpty()) v += " — " + n->str("descr");
+        if (n->num("size") > 0) v += ", " + humanSize(n->num("size"));
+        if (!n->str("ident").isEmpty()) v += ", serial " + n->str("ident");
+        p.facts.push_back({"Device", v});
+    }
+}
+
+}  // namespace
+
+// ---- Actions ---------------------------------------------------------------
+
+QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
+{
+    QVector<Action> out;
+    const Node *n = t.node(nodeId);
+    if (!n)
+        return out;
+
+    auto unmountAction = [&](const QString &mountId) {
+        const Node *m = t.node(mountId);
+        const QString why = unmountObstacle(t, *m);
+        out.push_back({"unmount", mountId, "Unmount " + m->name, why.isEmpty(), why, {}});
+    };
+
+    if (isProvider(*n)) {
+        const QStringList mounted = mountsOf(t, nodeId);
+        if (mounted.isEmpty()) {
+            const QString why = providerMountObstacle(t, *n);
+            out.push_back({"mount", nodeId, "Mount now", why.isEmpty(), why,
+                           {{"mountpoint", "Mount point (existing directory)", "string", ""},
+                            {"readonly", "Mount read-only", "bool", false}}});
+        }
+        for (const QString &m : mounted)
+            unmountAction(m);
+    } else if (n->kind == "dataset") {
+        if (n->str("mounted") == "yes") {
+            for (const QString &m : mountsOf(t, nodeId))
+                unmountAction(m);
+        } else if (n->str("type") == "filesystem") {
+            const QString why = datasetMountObstacle(*n);
+            out.push_back({"mount", nodeId, "Mount now", why.isEmpty(), why, {}});
+        }
+        out.push_back({"zfs.snapshot", nodeId, "Create snapshot", true, {},
+                       {{"name", "Snapshot name", "string", "@timestamp"},
+                        {"recursive", "Include all descendant datasets", "bool", false}}});
+    } else if (n->kind == "mount") {
+        unmountAction(nodeId);
+    } else if (n->kind == "pool") {
+        const QString why = scrubObstacle(*n);
+        out.push_back({"zpool.scrub", nodeId, "Start scrub", why.isEmpty(), why, {}});
+    }
+    return out;
+}
+
+// ---- Planning --------------------------------------------------------------
+
+static void planMount(const Topology &t, const Node &n, const QJsonObject &params, const PlanContext &ctx, Plan &p)
+{
+    if (n.kind == "dataset") {
+        p.title = QStringLiteral("Mount ZFS dataset %1 at %2").arg(n.name, n.str("mountpoint"));
+        const QString why = datasetMountObstacle(n);
+        if (!why.isEmpty()) {
+            p.blockers << why;
+            return;
+        }
+        p.facts.push_back({"Dataset", n.name});
+        p.facts.push_back({"Mount point", n.str("mountpoint") + " (from the dataset's mountpoint property)"});
+        p.changes << QStringLiteral("Mount %1 at %2").arg(n.name, n.str("mountpoint"));
+        p.steps.push_back({"Mount the dataset", {"zfs", "mount", n.name}, true});
+        return;
+    }
+    const QString mp = params.value("mountpoint").toString();
+    const bool ro = params.value("readonly").toBool();
+    const QString fs = contentOf(t, n.id);
+    p.title = QStringLiteral("Mount %1 at %2").arg(n.name, mp.isEmpty() ? QStringLiteral("…") : mp);
+    if (!isProvider(n)) {
+        p.blockers << "This object cannot be mounted.";
+        return;
+    }
+    const QString why = providerMountObstacle(t, n);
+    if (!why.isEmpty())
+        p.blockers << why;
+    static const QRegularExpression okPath(QStringLiteral("^/[^\\x00-\\x1f]*$"));
+    if (!okPath.match(mp).hasMatch() || mp.contains("/../") || mp.endsWith("/.."))
+        p.blockers << "The mount point must be an absolute path.";
+    else if (t.contains("mount:" + mp))
+        p.blockers << QStringLiteral("Something is already mounted at %1.").arg(mp);
+    else if (ctx.dirExists && !ctx.dirExists(mp))
+        p.blockers << QStringLiteral("%1 is not an existing directory. STORM does not create mount points.").arg(mp);
+    if (fs == "ext2fs")
+        p.warnings << "FreeBSD's native ext2fs driver does not replay journals and refuses filesystems "
+                      "with unsupported ext4 features; the mount may fail or be read-only.";
+    describeBacking(t, n.id, p);
+    const Node *src = t.node(n.id);
+    p.facts.push_back({"Filesystem", QStringLiteral("%1 (detected via %2)").arg(fs, src->str("contentSource").isEmpty()
+                                                         ? QStringLiteral("label") : src->str("contentSource"))});
+    p.facts.push_back({"Persistence", "This session only — /etc/fstab is not changed"});
+    if (!p.blockers.isEmpty())
+        return;
+    p.changes << QStringLiteral("Mount /dev/%1 (%2) at %3%4").arg(n.name, fs, mp, ro ? " read-only" : "");
+    QStringList argv{"mount", "-t", fs};
+    if (ro)
+        argv << "-o" << "ro";
+    argv << "/dev/" + n.name << mp;
+    p.steps.push_back({"Mount the filesystem", argv, true});
+}
+
+static void planUnmount(const Topology &t, const Node &m, Plan &p)
+{
+    p.title = QStringLiteral("Unmount %1").arg(m.name);
+    p.danger = Danger::Caution;
+    if (m.kind != "mount") {
+        p.blockers << "Not a mounted filesystem.";
+        return;
+    }
+    const QString why = unmountObstacle(t, m);
+    if (!why.isEmpty())
+        p.blockers << why;
+    p.facts.push_back({"Mounted", QStringLiteral("%1 (%2) from %3").arg(m.name, m.str("fstype"), m.str("source"))});
+    describeBacking(t, m.id, p);
+    for (const char *sys : {"/usr", "/var", "/tmp", "/boot", "/etc", "/home"})
+        if (m.name == sys || m.name.startsWith(QString(sys) + '/')) {
+            p.warnings << QStringLiteral("%1 is part of the running system; unmounting it can disrupt services and sessions.").arg(m.name);
+            break;
+        }
+    p.warnings << "Open files are checked by the kernel when the command runs: if anything is still using "
+                  "the filesystem the unmount fails with 'Device busy'. STORM never forces an unmount here.";
+    if (!p.blockers.isEmpty())
+        return;
+    p.changes << QStringLiteral("%1 will no longer be accessible until it is mounted again").arg(m.name);
+    p.changes << "Persistent configuration (/etc/fstab, ZFS properties) is not changed";
+    if (m.str("fstype") == "zfs")
+        p.steps.push_back({"Unmount the dataset", {"zfs", "unmount", m.str("source")}, true});
+    else
+        p.steps.push_back({"Unmount the filesystem", {"umount", m.name}, true});
+}
+
+static void planSnapshot(const Topology &t, const Node &n, const QJsonObject &params, Plan &p)
+{
+    const QString name = params.value("name").toString();
+    const bool recursive = params.value("recursive").toBool();
+    p.title = QStringLiteral("Snapshot %1@%2%3").arg(n.name, name, recursive ? " (recursive)" : "");
+    if (n.kind != "dataset") {
+        p.blockers << "Snapshots can only be taken of ZFS datasets.";
+        return;
+    }
+    static const QRegularExpression okName(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"));
+    if (!okName.match(name).hasMatch()) {
+        p.blockers << "Snapshot names may contain letters, digits and _ . : - and must start with a letter or digit.";
+        return;
+    }
+    const QStringList sets = recursive ? descendants(t, n.id) : QStringList{n.id};
+    for (const QString &d : sets) {
+        const QString snap = t.node(d)->name + '@' + name;
+        if (t.contains("snapshot:" + snap))
+            p.blockers << QStringLiteral("%1 already exists.").arg(snap);
+        p.affected << snap;
+    }
+    p.facts.push_back({"Dataset", n.name});
+    p.facts.push_back({"Snapshots created", QString::number(p.affected.size())});
+    if (!p.blockers.isEmpty())
+        return;
+    p.changes << QStringLiteral("Create %1 snapshot(s); no existing data is modified").arg(p.affected.size());
+    QStringList argv{"zfs", "snapshot"};
+    if (recursive)
+        argv << "-r";
+    argv << n.name + '@' + name;
+    p.steps.push_back({"Create the snapshot atomically", argv, true});
+}
+
+static void planScrub(const Node &n, Plan &p)
+{
+    p.title = QStringLiteral("Scrub pool %1").arg(n.name);
+    if (n.kind != "pool") {
+        p.blockers << "Only ZFS pools can be scrubbed.";
+        return;
+    }
+    const QString why = scrubObstacle(n);
+    if (!why.isEmpty()) {
+        p.blockers << why;
+        return;
+    }
+    p.facts.push_back({"Pool", QStringLiteral("%1 — %2, %3 allocated").arg(n.name, n.str("state"), humanSize(n.num("alloc")))});
+    p.changes << "Read and verify every allocated block; repair from redundancy where possible";
+    p.changes << "The scrub runs in the background and can be paused or stopped";
+    p.warnings << "Pool I/O is slower while the scrub runs.";
+    p.steps.push_back({"Start the scrub", {"zpool", "scrub", n.name}, true});
+}
+
+Plan makePlan(const Topology &t, const QString &op, const QString &target,
+              const QJsonObject &params, const PlanContext &ctx)
+{
+    Plan p;
+    p.op = op;
+    p.target = target;
+    p.params = params;
+    const Node *n = t.node(target);
+    if (!n) {
+        p.title = op;
+        p.blockers << QStringLiteral("%1 no longer exists.").arg(target);
+        return p;
+    }
+    if (op == "mount") planMount(t, *n, params, ctx, p);
+    else if (op == "unmount") planUnmount(t, *n, p);
+    else if (op == "zfs.snapshot") planSnapshot(t, *n, params, p);
+    else if (op == "zpool.scrub") planScrub(*n, p);
+    else {
+        p.title = op;
+        p.blockers << QStringLiteral("Unknown operation '%1'.").arg(op);
+    }
+
+    // Everything the target is built on is pinned and locked.
+    QStringList pinned = t.allBelow(target);
+    pinned.prepend(target);
+    for (const QString &id : pinned) {
+        p.fingerprints[id] = t.fingerprint(id);
+        const QString k = t.node(id)->kind;
+        if (id == target || k == "disk" || k == "pool")
+            p.locks << id;
+    }
+    return p;
+}
+
+QString validatePlan(const Plan &reviewed, const Topology &fresh, const PlanContext &ctx)
+{
+    const Plan now = makePlan(fresh, reviewed.op, reviewed.target, reviewed.params, ctx);
+    if (!now.blockers.isEmpty())
+        return "No longer possible: " + now.blockers.join(' ');
+    for (auto i = reviewed.fingerprints.begin(); i != reviewed.fingerprints.end(); ++i)
+        if (now.fingerprints.value(i.key()) != i.value())
+            return QStringLiteral("%1 changed after the plan was reviewed. Review a new plan.").arg(i.key());
+    if (now.fingerprints.size() != reviewed.fingerprints.size())
+        return "The storage stack under the target changed after the plan was reviewed.";
+    if (now.affected != reviewed.affected)
+        return "The set of affected objects changed after the plan was reviewed.";
+    if (now.steps.size() != reviewed.steps.size())
+        return "The required commands changed after the plan was reviewed.";
+    for (int i = 0; i < now.steps.size(); ++i)
+        if (now.steps[i].argv != reviewed.steps[i].argv)
+            return "The required commands changed after the plan was reviewed.";
+    return {};
+}
+
+}  // namespace storm

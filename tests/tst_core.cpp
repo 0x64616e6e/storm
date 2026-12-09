@@ -1,0 +1,447 @@
+// Tests for the pure parts of STORM: topology construction from captured
+// inputs, layout, warnings, planning, validation, and the job runner (which
+// only ever runs /bin/echo, /usr/bin/false and /bin/sleep here).
+#include "core/build.h"
+#include "core/layout.h"
+#include "core/plan.h"
+#include "stormd/jobs.h"
+
+#include <QFile>
+#include <QJsonDocument>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QtTest>
+
+using namespace storm;
+
+namespace {
+
+QString provider(const QString &id, const QString &name, qint64 size, const QString &config, const QString &mode = "r0w0e0")
+{
+    return QStringLiteral("<provider id=\"%1\"><geom ref=\"x\"/><mode>%5</mode><name>%2</name>"
+                          "<mediasize>%3</mediasize><sectorsize>512</sectorsize><stripesize>4096</stripesize>"
+                          "<stripeoffset>0</stripeoffset><config>%4</config></provider>").arg(id, name).arg(size).arg(config, mode);
+}
+QString consumer(const QString &ref)
+{
+    return QStringLiteral("<consumer id=\"c%1\"><geom ref=\"x\"/><provider ref=\"%1\"/><mode>r1w1e1</mode></consumer>").arg(ref);
+}
+QString part(const QString &id, const QString &name, qint64 start, qint64 end, const QString &type, const QString &label)
+{
+    return provider(id, name, (end - start + 1) * 512,
+                    QStringLiteral("<start>%1</start><end>%2</end><index>1</index><type>%3</type><label>%4</label>"
+                                   "<rawuuid>uuid-%5</rawuuid>").arg(start).arg(end).arg(type, label, name));
+}
+
+// Two GPT disks (EFI + swap + ZFS mirror halves), a gmirror of two more disks
+// carrying a second pool, and a USB stick with a misaligned MBR partition.
+QString geomXml()
+{
+    const qint64 last = 2000000000;
+    QString x = "<mesh>";
+    x += "<class id=\"k1\"><name>SWAP</name><geom id=\"g0\"><name>swap</name><rank>3</rank>" + consumer("p_ada0p2") + "</geom></class>";
+    x += "<class id=\"k2\"><name>DISK</name>";
+    for (const char *d : {"ada0", "ada1", "ada2", "ada3"})
+        x += QStringLiteral("<geom id=\"g_%1\"><name>%1</name><rank>1</rank><config></config>").arg(d)
+             + provider(QStringLiteral("p_%1").arg(d), d, (last + 41) * 512,
+                        QStringLiteral("<ident>SER-%1</ident><lunid>5000c500%1</lunid><descr>TestDisk 1TB</descr><rotationrate>7200</rotationrate>").arg(d))
+             + "</geom>";
+    x += "<geom id=\"g_da0\"><name>da0</name><rank>1</rank><config></config>"
+         + provider("p_da0", "da0", 60125184LL * 512, "<ident>USB123</ident><descr>USB Stick</descr>") + "</geom></class>";
+    x += "<class id=\"k3\"><name>PART</name>";
+    for (const char *d : {"ada0", "ada1"})
+        x += QStringLiteral("<geom id=\"gp_%1\"><name>%1</name><rank>2</rank><config><scheme>GPT</scheme><entries>128</entries>"
+                            "<first>40</first><last>%2</last><state>OK</state></config>").arg(d).arg(last)
+             + consumer(QStringLiteral("p_%1").arg(d))
+             + part(QStringLiteral("p_%1p1").arg(d), QStringLiteral("%1p1").arg(d), 40, 532519, "efi", QStringLiteral("efi-%1").arg(d))
+             + part(QStringLiteral("p_%1p2").arg(d), QStringLiteral("%1p2").arg(d), 532520, 4726823, "freebsd-swap", "")
+             // leaves ~1.9 GiB free between p2 and p3
+             + part(QStringLiteral("p_%1p3").arg(d), QStringLiteral("%1p3").arg(d), 8388608, last, "freebsd-zfs", "")
+             + "</geom>";
+    x += "<geom id=\"gp_da0\"><name>da0</name><rank>2</rank><config><scheme>MBR</scheme><entries>4</entries><first>63</first>"
+         "<last>60125183</last><state>OK</state></config>" + consumer("p_da0")
+         + part("p_da0s1", "da0s1", 63, 60125183, "fat32", "") + "</geom></class>";
+    x += "<class id=\"k4\"><name>LABEL</name><geom id=\"gl1\"><name>ada0p1</name><rank>3</rank><config></config>"
+         + consumer("p_ada0p1") + provider("p_gpt_efi", "gpt/efi-ada0", 272629760, "<index>0</index>")
+         + "</geom><geom id=\"gl2\"><name>da0s1</name><rank>3</rank><config></config>"
+         + consumer("p_da0s1") + provider("p_msdos", "msdosfs/STICK", 1000, "<index>0</index>") + "</geom></class>";
+    x += "<class id=\"k5\"><name>MIRROR</name><geom id=\"gm\"><name>gm0</name><rank>2</rank><config><State>COMPLETE</State></config>"
+         + consumer("p_ada2") + consumer("p_ada3") + provider("p_gm0", "mirror/gm0", last * 512, "") + "</geom></class>";
+    return x + "</mesh>";
+}
+
+QByteArray zpoolStatus(bool scrubbing = false)
+{
+    auto leaf = [](const QString &name, const QString &guid) {
+        return QJsonObject{{"name", name}, {"vdev_type", "disk"}, {"guid", guid}, {"path", "/dev/" + name},
+                           {"class", "normal"}, {"state", "ONLINE"}, {"read_errors", "0"}, {"write_errors", "0"},
+                           {"checksum_errors", name == "ada1p3" ? "3" : "0"}};
+    };
+    QJsonObject mirror{{"name", "mirror-0"}, {"vdev_type", "mirror"}, {"guid", "100"}, {"class", "normal"}, {"state", "ONLINE"},
+                       {"vdevs", QJsonObject{{"ada0p3", leaf("ada0p3", "101")}, {"ada1p3", leaf("ada1p3", "102")}}}};
+    QJsonObject tank{{"name", "tank"}, {"state", "ONLINE"}, {"error_count", "0"},
+                     {"vdevs", QJsonObject{{"tank", QJsonObject{{"name", "tank"}, {"vdev_type", "root"}, {"vdevs", QJsonObject{{"mirror-0", mirror}}}}}}}};
+    if (scrubbing)
+        tank["scan_stats"] = QJsonObject{{"function", "SCRUB"}, {"state", "SCANNING"}};
+    QJsonObject scratch{{"name", "scratch"}, {"state", "ONLINE"},
+                        {"vdevs", QJsonObject{{"scratch", QJsonObject{{"name", "scratch"}, {"vdev_type", "root"},
+                            {"vdevs", QJsonObject{{"mirror/gm0", leaf("mirror/gm0", "201")}}}}}}}};
+    return QJsonDocument(QJsonObject{{"pools", QJsonObject{{"tank", tank}, {"scratch", scratch}}}}).toJson();
+}
+
+RawInputs inputs()
+{
+    RawInputs in;
+    in.geomXml = geomXml();
+    in.zpoolStatusJson = zpoolStatus();
+    in.zpoolList = "tank\t1000\t850\t150\t10\t85\t1.00\tONLINE\t1\toff\t-\n"
+                   "scratch\t1000\t100\t900\t0\t10\t1.00\tONLINE\t2\toff\t-\n";
+    auto ds = [](const QString &name, const QString &type, const QString &mp, const QString &mounted, const QString &origin = "-",
+                 const QString &canmount = "on") {
+        return QStringList{name, type, "100", "900", "50", mp, mounted, origin, "lz4", "1.50", "off", canmount, "off", "g" + name}.join('\t') + '\n';
+    };
+    in.zfsList = ds("tank", "filesystem", "/tank", "yes") + ds("tank/home", "filesystem", "/tank/home", "yes")
+                 + ds("tank/home/alice", "filesystem", "/tank/home/alice", "yes")
+                 + ds("tank/home@monday", "snapshot", "-", "-") + ds("tank/clone", "filesystem", "/tank/clone", "no", "tank/home@monday")
+                 + ds("tank/legacy", "filesystem", "legacy", "no") + ds("scratch", "filesystem", "/scratch", "yes");
+    in.mounts = {{"tank", "/tank", "zfs", {"rw"}, 1000, 100, 900},
+                 {"tank/home", "/tank/home", "zfs", {"rw"}, 1000, 100, 900},
+                 {"tank/home/alice", "/tank/home/alice", "zfs", {"rw"}, 1000, 100, 900},
+                 {"/dev/gpt/efi-ada0", "/boot/efi", "msdosfs", {"rw"}, 1000, 100, 900},
+                 {"scratch", "/scratch", "zfs", {"rw"}, 1000, 100, 900},
+                 {"devfs", "/dev", "devfs", {"rw"}, 0, 0, 0},
+                 {"rootpool/ROOT", "/", "zfs", {"rw"}, 1000, 100, 900}};
+    in.fstyp.insert("ada1p1", "msdosfs");
+    in.privileged = true;
+    return in;
+}
+
+PlanContext ctx()
+{
+    PlanContext c;
+    c.dirExists = [](const QString &p) { return p == "/mnt" || p == "/media/stick"; };
+    return c;
+}
+
+}  // namespace
+
+class TestCore : public QObject {
+    Q_OBJECT
+private slots:
+    void geomStackIsOneGraph()
+    {
+        const Topology t = buildTopology(inputs());
+        QCOMPARE(t.ofKind("disk").size(), 5);
+        QCOMPARE(t.node("partition:ada0p3")->str("type"), QString("freebsd-zfs"));
+        QCOMPARE(t.node("disk:ada0")->str("ident"), QString("SER-ada0"));
+        // The mirror sits on two disks and carries a pool: disk -> gmirror -> vdev -> pool -> dataset -> mount.
+        QCOMPARE(t.node("geom:mirror/gm0")->kind, QString("geom"));
+        const QStringList up = t.allAbove("disk:ada2");
+        for (const char *id : {"geom:mirror/gm0", "vdev:scratch/201", "pool:scratch", "dataset:scratch", "mount:/scratch"})
+            QVERIFY2(up.contains(id), id);
+        QVERIFY(!up.contains("pool:tank"));
+        QCOMPARE(rootDisks(t, "mount:/scratch"), QStringList({"disk:ada2", "disk:ada3"}));
+        // Nested mounts depend on their parents.
+        QVERIFY(t.allAbove("mount:/tank").contains("mount:/tank/home/alice"));
+        QVERIFY(t.above("snapshot:tank/home@monday").contains("dataset:tank/clone"));
+    }
+
+    void contentDetectionKeepsItsSource()
+    {
+        const Topology t = buildTopology(inputs());
+        QCOMPARE(t.node("partition:ada0p3")->str("content"), QString("zfs-member"));
+        QCOMPARE(t.node("partition:ada0p2")->str("content"), QString("swap"));
+        QCOMPARE(t.node("partition:ada0p2")->str("contentSource"), QString("active swap"));
+        QCOMPARE(t.node("partition:ada0p1")->str("contentSource"), QString("mounted"));
+        QCOMPARE(t.node("partition:ada1p1")->str("contentSource"), QString("fstyp"));
+        QCOMPARE(t.node("partition:ada1p2")->str("contentSource"), QString("partition type (not verified)"));
+        QCOMPARE(contentOf(t, "partition:da0s1"), QString("msdosfs"));
+        QCOMPARE(mountsOf(t, "partition:ada0p1"), QStringList{"mount:/boot/efi"});
+        QVERIFY(contentOf(t, "disk:ada2").isEmpty());
+    }
+
+    void healthUnknownIsNotHealthy()
+    {
+        const Topology t = buildTopology(inputs());
+        QCOMPARE(t.node("disk:ada0")->attrs["health"].toObject()["status"].toString(), QString("unknown"));
+        const QJsonObject ok = parseSmartctlJson(R"({"smart_status":{"passed":true},"temperature":{"current":31}})");
+        QCOMPARE(ok["status"].toString(), QString("ok"));
+        QCOMPARE(ok["temperatureC"].toInt(), 31);
+        const QJsonObject bad = parseSmartctlJson(R"({"smart_status":{"passed":true},"ata_smart_attributes":{"table":[
+            {"id":5,"name":"Reallocated_Sector_Ct","raw":{"value":12}}]}})");
+        QCOMPARE(bad["status"].toString(), QString("warning"));
+        const QJsonObject bridge = parseSmartctlJson(R"({"smartctl":{"messages":[{"string":"Unknown USB bridge","severity":"error"}]}})");
+        QCOMPARE(bridge["status"].toString(), QString("unknown"));
+        QCOMPARE(bridge["reason"].toString(), QString("Unknown USB bridge"));
+        const QJsonObject nvme = parseNvmeHealthLog(
+            "SMART/Health Information Log\n============================\n"
+            "Critical Warning State:         0x00\n Available spare:               0\n"
+            "Temperature:                    310 K, 36.85 C, 98.33 F\nAvailable spare:                100\n"
+            "Percentage used:                95\nMedia errors:                   0\n");
+        QCOMPARE(nvme["status"].toString(), QString("warning"));
+        QCOMPARE(nvme["temperatureC"].toInt(), 37);
+        QCOMPARE(nvme["availableSparePercent"].toInt(), 100);
+        QCOMPARE(parseNvmeHealthLog("garbage")["status"].toString(), QString("unknown"));
+    }
+
+    void camTransport()
+    {
+        const auto m = parseCamDevlist(
+            "scbus0 on ahcich0 bus 0:\n<Samsung SSD 860 EVO 1TB RVT04B6Q>  at scbus0 target 0 lun 0 (pass0,ada0)\n"
+            "<>                                 at scbus0 target -1 lun ffffffff ()\n"
+            "scbus7 on umass-sim0 bus 0:\n<USB SanDisk 3.2Gen1 1.00>         at scbus7 target 0 lun 0 (da0,pass2)\n");
+        QCOMPARE(m.value("ada0"), QString("SATA"));
+        QCOMPARE(m.value("da0"), QString("USB"));
+        QVERIFY(!m.contains("pass0"));
+    }
+
+    void layoutFindsFreeSpaceAndMisalignment()
+    {
+        const Topology t = buildTopology(inputs());
+        const Layout l = partitionLayout(t, "disk:ada0");
+        QVERIFY(l.valid);
+        QCOMPARE(l.scheme, QString("GPT"));
+        QCOMPARE(l.regions.size(), 4);  // p1, p2, free, p3
+        QVERIFY(l.regions[2].free);
+        QCOMPARE(l.regions[2].start, 4726824);
+        QCOMPARE(l.regions[2].end, 8388607);
+        QVERIFY(l.regions[0].aligned);
+        const Layout usb = partitionLayout(t, "disk:da0");
+        QVERIFY(!usb.regions[0].aligned);  // starts at sector 63
+        QVERIFY(!partitionLayout(t, "disk:ada2").valid);
+    }
+
+    void warnings()
+    {
+        const QVector<Warning> ws = topologyWarnings(buildTopology(inputs()));
+        auto has = [&](const QString &needle) {
+            for (const Warning &w : ws)
+                if (w.text.contains(needle))
+                    return true;
+            return false;
+        };
+        QVERIFY(has("Pool tank is 85% full"));
+        QVERIFY(has("3 checksum errors"));
+        QVERIFY(has("da0s1 does not start on a 4 KiB boundary"));
+        // scratch is a single vdev as far as ZFS knows, even though GEOM mirrors it underneath.
+        QVERIFY(has("Pool scratch: data vdev mirror/gm0 has no redundancy"));
+        QVERIFY(!has("Pool tank: data vdev"));
+    }
+
+    void jsonRoundTripPreservesFingerprints()
+    {
+        const Topology a = buildTopology(inputs());
+        const Topology b = Topology::fromJson(QJsonDocument::fromJson(QJsonDocument(a.toJson()).toJson()).object());
+        QCOMPARE(a.digest(), b.digest());
+        QCOMPARE(a.fingerprint("mount:/tank/home"), b.fingerprint("mount:/tank/home"));
+    }
+
+    void actionsExplainWhyTheyAreDisabled()
+    {
+        const Topology t = buildTopology(inputs());
+        auto action = [&](const QString &node, const QString &op) {
+            for (const Action &a : actionsFor(t, node))
+                if (a.op == op)
+                    return a;
+            return Action{};
+        };
+        QVERIFY(action("partition:da0s1", "mount").enabled);
+        QVERIFY(action("partition:ada0p3", "mount").reason.contains("ZFS pool"));
+        QVERIFY(action("disk:ada0", "mount").reason.contains("partition table"));
+        QVERIFY(action("mount:/tank/home", "unmount").reason.contains("/tank/home/alice"));
+        QVERIFY(action("mount:/tank/home/alice", "unmount").enabled);
+        QVERIFY(!action("mount:/", "unmount").enabled);
+        QVERIFY(action("dataset:tank/legacy", "mount").reason.contains("legacy"));
+        QCOMPARE(action("partition:ada0p1", "unmount").target, QString("mount:/boot/efi"));
+        QVERIFY(action("pool:tank", "zpool.scrub").enabled);
+        RawInputs in = inputs();
+        in.zpoolStatusJson = zpoolStatus(true);
+        QVERIFY(actionsFor(buildTopology(in), "pool:tank").first().reason.contains("already in progress"));
+    }
+
+    void mountPlan()
+    {
+        const Topology t = buildTopology(inputs());
+        Plan p = makePlan(t, "mount", "partition:da0s1", {{"mountpoint", "/media/stick"}, {"readonly", true}}, ctx());
+        QVERIFY(p.executable());
+        QCOMPARE(p.steps.size(), 1);
+        QCOMPARE(p.steps[0].argv, QStringList({"mount", "-t", "msdosfs", "-o", "ro", "/dev/da0s1", "/media/stick"}));
+        QVERIFY(p.locks.contains("disk:da0"));
+        QVERIFY(p.fingerprints.contains("disk:da0"));
+        // Hostile or wrong mount points never reach a command line.
+        for (const char *bad : {"", "relative", "/nonexistent", "/tank", "/mnt/../etc"}) {
+            p = makePlan(t, "mount", "partition:da0s1", {{"mountpoint", bad}}, ctx());
+            QVERIFY2(!p.executable() && p.steps.isEmpty(), bad);
+        }
+        p = makePlan(t, "mount", "partition:ada0p3", {{"mountpoint", "/mnt"}}, ctx());
+        QVERIFY(!p.executable());
+        QVERIFY(!makePlan(t, "format", "disk:ada0", {}, ctx()).executable());
+        QVERIFY(!makePlan(t, "mount", "disk:gone", {{"mountpoint", "/mnt"}}, ctx()).executable());
+    }
+
+    void recursiveSnapshotListsExactObjects()
+    {
+        const Topology t = buildTopology(inputs());
+        Plan p = makePlan(t, "zfs.snapshot", "dataset:tank/home", {{"name", "pre-upgrade"}, {"recursive", true}}, ctx());
+        QVERIFY(p.executable());
+        QCOMPARE(p.affected, QStringList({"tank/home@pre-upgrade", "tank/home/alice@pre-upgrade"}));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "snapshot", "-r", "tank/home@pre-upgrade"}));
+        QCOMPARE(p.danger, Danger::Routine);
+        QVERIFY(!makePlan(t, "zfs.snapshot", "dataset:tank/home", {{"name", "monday"}}, ctx()).executable());
+        for (const char *bad : {"", "-r", "a b", "x@y", "a/b", "$(reboot)"})
+            QVERIFY2(!makePlan(t, "zfs.snapshot", "dataset:tank/home", {{"name", bad}}, ctx()).executable(), bad);
+    }
+
+    void stalePlansAreRefused()
+    {
+        const RawInputs in = inputs();
+        const Topology t = buildTopology(in);
+        const Plan p = makePlan(t, "mount", "partition:da0s1", {{"mountpoint", "/media/stick"}}, ctx());
+        QVERIFY(validatePlan(p, t, ctx()).isEmpty());
+
+        // Usage counters changing is not a reason to refuse.
+        RawInputs busy = in;
+        busy.mounts[0].used += 4096;
+        busy.zpoolList.replace("\t850\t", "\t851\t");
+        QVERIFY(validatePlan(p, buildTopology(busy), ctx()).isEmpty());
+
+        // A different stick in the same slot is.
+        RawInputs swapped = in;
+        swapped.geomXml.replace("USB123", "USB999");
+        QVERIFY(validatePlan(p, buildTopology(swapped), ctx()).contains("disk:da0 changed"));
+
+        // So is someone mounting it in the meantime.
+        RawInputs mounted = in;
+        mounted.mounts.push_back({"/dev/da0s1", "/mnt", "msdosfs", {"rw"}, 1, 1, 0});
+        QVERIFY(validatePlan(p, buildTopology(mounted), ctx()).contains("Already mounted"));
+
+        // And a recursive snapshot whose set of datasets grew.
+        const Plan snap = makePlan(t, "zfs.snapshot", "dataset:tank/home", {{"name", "s1"}, {"recursive", true}}, ctx());
+        RawInputs grown = in;
+        grown.zfsList += QStringList{"tank/home/bob", "filesystem", "1", "1", "1", "/tank/home/bob", "no", "-", "lz4", "1.00", "off", "on", "off", "gb"}.join('\t') + '\n';
+        QVERIFY(!validatePlan(snap, buildTopology(grown), ctx()).isEmpty());
+    }
+
+    void planJsonRoundTrip()
+    {
+        const Topology t = buildTopology(inputs());
+        Plan p = makePlan(t, "unmount", "mount:/tank/home/alice", {}, ctx());
+        p.id = "abc";
+        p.created = QDateTime::fromString("2026-01-02T03:04:05Z", Qt::ISODate);
+        const Plan q = Plan::fromJson(QJsonDocument::fromJson(QJsonDocument(p.toJson()).toJson()).object());
+        QCOMPARE(q.id, p.id);
+        QCOMPARE(q.danger, Danger::Caution);
+        QCOMPARE(q.steps[0].argv, QStringList({"zfs", "unmount", "tank/home/alice"}));
+        QCOMPARE(q.fingerprints, p.fingerprints);
+        QCOMPARE(q.warnings, p.warnings);
+        QCOMPARE(q.created, p.created);
+    }
+
+    // ---- Job runner ----
+
+    void jobsRunStepsAndJournal()
+    {
+        QTemporaryDir dir;
+        Journal journal(dir.filePath("audit/audit.jsonl"));
+        Topology topo;
+        QString verdict;
+        JobManager jobs([&](std::function<void(const Topology &)> cb) { cb(topo); },
+                        [&](const Plan &, const Topology &) { return verdict; }, &journal);
+        auto plan = [](const QString &lock, QVector<Step> steps) {
+            Plan p;
+            p.id = "plan-" + lock;
+            p.op = "test";
+            p.title = "test " + lock;
+            p.locks = QStringList{lock};
+            p.steps = std::move(steps);
+            return p;
+        };
+        QSignalSpy finished(&jobs, &JobManager::jobFinished);
+        QString err;
+
+        // Arguments are passed verbatim: no shell ever sees them.
+        const QString ok = jobs.submit(plan("a", {{"say", {"echo", "hello; $(id) `id` > /dev/null"}, true}, {"again", {"echo", "two"}, true}}), "alice", 1001, &err);
+        QVERIFY2(!ok.isEmpty(), qPrintable(err));
+        QTRY_COMPARE(jobs.job(ok)->state, QString("succeeded"));
+        QCOMPARE(jobs.job(ok)->steps[0].out, QString("hello; $(id) `id` > /dev/null\n"));
+        QCOMPARE(jobs.job(ok)->steps[1].exitCode, 0);
+
+        // A failing step stops the job; later steps never run.
+        const QString bad = jobs.submit(plan("a", {{"fail", {"false"}, true}, {"never", {"echo", "x"}, true}}), "alice", 1001, &err);
+        QTRY_COMPARE(jobs.job(bad)->state, QString("failed"));
+        QVERIFY(!jobs.job(bad)->steps[1].ran);
+
+        // Validation failure refuses the job before anything runs.
+        verdict = "disk:da0 changed";
+        const QString stale = jobs.submit(plan("a", {{"say", {"echo", "x"}, true}}), "alice", 1001, &err);
+        QTRY_COMPARE(jobs.job(stale)->state, QString("refused"));
+        QVERIFY(!jobs.job(stale)->steps[0].ran);
+        verdict.clear();
+
+        QVERIFY(jobs.submit(plan("a", {{"missing", {"no-such-storm-tool"}, true}}), "alice", 1001, &err).size() > 0);
+        QTRY_COMPARE(finished.count(), 4);
+        QCOMPARE(jobs.toJson().last().toObject()["state"].toString(), QString("failed"));
+
+        QFile f(journal.path());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QList<QByteArray> lines = f.readAll().trimmed().split('\n');
+        QCOMPARE(lines.size(), 8);  // submitted + finished for each of the four jobs
+        const QJsonObject last = QJsonDocument::fromJson(lines[1]).object();
+        QCOMPARE(last["event"].toString(), QString("job.finished"));
+        QCOMPARE(last["user"].toString(), QString("alice"));
+        QCOMPARE(last["steps"].toArray()[0].toObject()["exitCode"].toInt(), 0);
+        QVERIFY(!(f.permissions() & (QFile::ReadGroup | QFile::ReadOther)));
+    }
+
+    void conflictingJobsAreSerialisedAndCancellable()
+    {
+        QTemporaryDir dir;
+        Journal journal(dir.filePath("audit.jsonl"));
+        JobManager jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
+                        [](const Plan &, const Topology &) { return QString(); }, &journal);
+        auto plan = [](const QStringList &locks, const QStringList &argv, bool cancelSafe = true) {
+            Plan p;
+            p.id = "p";
+            p.title = "t";
+            p.locks = locks;
+            p.steps = {{"step", argv, cancelSafe}};
+            return p;
+        };
+        QString err;
+        const QString slow = jobs.submit(plan({"disk:ada0"}, {"sleep", "30"}), "u", 1, &err);
+        const QString waiting = jobs.submit(plan({"dataset:x", "disk:ada0"}, {"echo", "after"}), "u", 1, &err);
+        const QString other = jobs.submit(plan({"disk:ada1"}, {"echo", "independent"}), "u", 1, &err);
+        QTRY_COMPARE(jobs.job(other)->state, QString("succeeded"));
+        QCOMPARE(jobs.job(slow)->state, QString("running"));
+        QCOMPARE(jobs.job(waiting)->state, QString("queued"));
+
+        QVERIFY(jobs.cancel(slow, &err));
+        QTRY_COMPARE(jobs.job(slow)->state, QString("cancelled"));
+        QTRY_COMPARE(jobs.job(waiting)->state, QString("succeeded"));
+
+        // A step marked as unsafe to interrupt is left to finish.
+        const QString unsafe = jobs.submit(plan({"disk:ada2"}, {"sleep", "1"}, false), "u", 1, &err);
+        QTRY_COMPARE(jobs.job(unsafe)->state, QString("running"));
+        QVERIFY(!jobs.cancel(unsafe, &err));
+        QVERIFY(err.contains("cannot be interrupted"));
+        QTRY_COMPARE_WITH_TIMEOUT(jobs.job(unsafe)->state, QString("cancelled"), 5000);
+        QVERIFY(jobs.job(unsafe)->steps[0].ran);
+        QCOMPARE(jobs.job(unsafe)->steps[0].exitCode, 0);
+    }
+
+    void noJournalNoExecution()
+    {
+        Journal blocked("/dev/null/audit.jsonl");
+        JobManager jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
+                        [](const Plan &, const Topology &) { return QString(); }, &blocked);
+        Plan p;
+        p.steps = {{"step", {"echo", "x"}, true}};
+        QString err;
+        QVERIFY(jobs.submit(p, "u", 1, &err).isEmpty());
+        QVERIFY(err.contains("audit journal"));
+        QVERIFY(jobs.toJson().isEmpty());
+    }
+};
+
+QTEST_GUILESS_MAIN(TestCore)
+#include "tst_core.moc"

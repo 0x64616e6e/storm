@@ -1,0 +1,81 @@
+#pragma once
+
+#include "core/plan.h"
+
+#include <QObject>
+#include <QProcess>
+#include <functional>
+
+namespace storm {
+
+// Append-only audit journal, one JSON object per line.
+class Journal {
+public:
+    explicit Journal(const QString &path) : path_(path) {}
+    bool write(QJsonObject record, QString *error = nullptr);
+    const QString &path() const { return path_; }
+
+private:
+    QString path_;
+};
+
+struct StepRecord {
+    QString description;
+    QStringList argv;
+    bool ran = false;
+    int exitCode = -1;
+    QString out, err, error;
+    QDateTime started, finished;
+};
+
+struct Job {
+    QString id, state;  // queued, validating, running, succeeded, failed, refused, cancelled
+    Plan plan;
+    QString user;
+    uint uid = 0;
+    QDateTime queued, started, finished;
+    QVector<StepRecord> steps;
+    QString error;
+    bool cancelRequested = false;
+
+    bool active() const { return state == "validating" || state == "running"; }
+    bool done() const { return !active() && state != "queued"; }
+    QJsonObject toJson() const;
+};
+
+// Runs reviewed plans. Jobs whose lock sets overlap never run concurrently,
+// and every job is revalidated against fresh discovery data before its first
+// command starts.
+class JobManager : public QObject {
+    Q_OBJECT
+public:
+    using FreshTopology = std::function<void(std::function<void(const Topology &)>)>;
+    using Validator = std::function<QString(const Plan &, const Topology &)>;
+
+    JobManager(FreshTopology fresh, Validator validate, Journal *journal, QObject *parent = nullptr);
+
+    // Returns the job id, or an empty string and *error.
+    QString submit(const Plan &plan, const QString &user, uint uid, QString *error);
+    bool cancel(const QString &jobId, QString *error);
+    QJsonArray toJson() const;
+    const Job *job(const QString &id) const;
+
+signals:
+    void changed();
+    void jobFinished(const QString &id);
+
+private:
+    Job *find(const QString &id);
+    void pump();
+    void begin(const QString &id);
+    void runStep(const QString &id, int index);
+    void finish(Job &job, const QString &state, const QString &error = {});
+
+    FreshTopology fresh_;
+    Validator validate_;
+    Journal *journal_;
+    QVector<Job> jobs_;
+    QHash<QString, QProcess *> procs_;
+};
+
+}  // namespace storm

@@ -1,0 +1,266 @@
+#include "jobs.h"
+
+#include "core/runner.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QUuid>
+
+namespace storm {
+
+static const int kMaxCapture = 256 * 1024;
+static const int kMaxJobs = 200;
+
+static QString stamp(const QDateTime &t) { return t.isValid() ? t.toString(Qt::ISODateWithMs) : QString(); }
+
+bool Journal::write(QJsonObject record, QString *error)
+{
+    record.insert("ts", stamp(QDateTime::currentDateTimeUtc()));
+    QDir().mkpath(QFileInfo(path_).absolutePath());
+    QFile f(path_);
+    const bool existed = f.exists();
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Append)) {
+        if (error)
+            *error = QStringLiteral("cannot write audit journal %1: %2").arg(path_, f.errorString());
+        return false;
+    }
+    if (!existed)
+        f.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+    const QByteArray line = QJsonDocument(record).toJson(QJsonDocument::Compact) + '\n';
+    if (f.write(line) != line.size() || !f.flush()) {
+        if (error)
+            *error = QStringLiteral("cannot write audit journal %1: %2").arg(path_, f.errorString());
+        return false;
+    }
+    return true;
+}
+
+QJsonObject Job::toJson() const
+{
+    QJsonArray ss;
+    for (const StepRecord &s : steps)
+        ss.append(QJsonObject{{"description", s.description}, {"argv", QJsonArray::fromStringList(s.argv)},
+                              {"ran", s.ran}, {"exitCode", s.exitCode}, {"stdout", s.out}, {"stderr", s.err},
+                              {"error", s.error}, {"started", stamp(s.started)}, {"finished", stamp(s.finished)}});
+    return {{"id", id}, {"state", state}, {"op", plan.op}, {"target", plan.target}, {"title", plan.title},
+            {"params", plan.params}, {"user", user}, {"uid", static_cast<qint64>(uid)}, {"error", error},
+            {"queued", stamp(queued)}, {"started", stamp(started)}, {"finished", stamp(finished)}, {"steps", ss}};
+}
+
+JobManager::JobManager(FreshTopology fresh, Validator validate, Journal *journal, QObject *parent)
+    : QObject(parent), fresh_(std::move(fresh)), validate_(std::move(validate)), journal_(journal)
+{
+}
+
+Job *JobManager::find(const QString &id)
+{
+    for (Job &j : jobs_)
+        if (j.id == id)
+            return &j;
+    return nullptr;
+}
+
+const Job *JobManager::job(const QString &id) const
+{
+    return const_cast<JobManager *>(this)->find(id);
+}
+
+QJsonArray JobManager::toJson() const
+{
+    QJsonArray a;
+    for (const Job &j : jobs_)
+        a.append(j.toJson());
+    return a;
+}
+
+QString JobManager::submit(const Plan &plan, const QString &user, uint uid, QString *error)
+{
+    if (!plan.executable()) {
+        *error = "the plan is not executable";
+        return {};
+    }
+    Job j;
+    j.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    j.state = "queued";
+    j.plan = plan;
+    j.user = user;
+    j.uid = uid;
+    j.queued = QDateTime::currentDateTimeUtc();
+    for (const Step &s : plan.steps) {
+        StepRecord r;
+        r.description = s.description;
+        r.argv = s.argv;
+        j.steps << r;
+    }
+    // No audit trail, no execution.
+    QJsonObject rec = j.toJson();
+    rec.insert("event", "job.submitted");
+    rec.insert("planId", plan.id);
+    if (!journal_->write(rec, error))
+        return {};
+
+    for (int i = 0; i < jobs_.size() && jobs_.size() >= kMaxJobs; ++i)
+        if (jobs_[i].done())
+            jobs_.remove(i--);
+    jobs_ << j;
+    emit changed();
+    pump();
+    return j.id;
+}
+
+void JobManager::pump()
+{
+    QStringList held;
+    for (const Job &j : jobs_)
+        if (j.active())
+            held << j.plan.locks;
+    QStringList startable;
+    for (const Job &j : jobs_) {
+        if (j.state != "queued")
+            continue;
+        bool conflict = false;
+        for (const QString &l : j.plan.locks)
+            conflict = conflict || held.contains(l);
+        held << j.plan.locks;  // also keeps later conflicting jobs behind this one
+        if (!conflict)
+            startable << j.id;
+    }
+    for (const QString &id : startable)
+        begin(id);
+}
+
+void JobManager::begin(const QString &id)
+{
+    Job *j = find(id);
+    j->state = "validating";
+    j->started = QDateTime::currentDateTimeUtc();
+    emit changed();
+    fresh_([this, id](const Topology &t) {
+        Job *job = find(id);
+        if (!job || job->state != "validating")
+            return;
+        if (job->cancelRequested) {
+            finish(*job, "cancelled");
+            return;
+        }
+        const QString why = validate_(job->plan, t);
+        if (!why.isEmpty()) {
+            finish(*job, "refused", why);
+            return;
+        }
+        job->state = "running";
+        emit changed();
+        runStep(id, 0);
+    });
+}
+
+void JobManager::runStep(const QString &id, int index)
+{
+    Job *j = find(id);
+    if (index >= j->steps.size()) {
+        finish(*j, "succeeded");
+        return;
+    }
+    StepRecord &rec = j->steps[index];
+    rec.started = QDateTime::currentDateTimeUtc();
+    const QString prog = rec.argv.isEmpty() ? QString() : resolveTool(rec.argv.first());
+    if (prog.isEmpty()) {
+        rec.error = QStringLiteral("tool not found: %1").arg(rec.argv.value(0));
+        rec.finished = rec.started;
+        finish(*j, "failed", rec.error);
+        return;
+    }
+    auto *p = new QProcess(this);
+    procs_.insert(id, p);
+    p->setProcessEnvironment(cleanEnvironment());
+    p->setStandardInputFile(QProcess::nullDevice());
+    connect(p, &QProcess::readyReadStandardOutput, this, [this, id, index, p] {
+        if (Job *job = find(id))
+            job->steps[index].out += QString::fromUtf8(p->readAllStandardOutput()).left(kMaxCapture - job->steps[index].out.size());
+    });
+    connect(p, &QProcess::readyReadStandardError, this, [this, id, index, p] {
+        if (Job *job = find(id))
+            job->steps[index].err += QString::fromUtf8(p->readAllStandardError()).left(kMaxCapture - job->steps[index].err.size());
+    });
+    auto done = [this, id, index, p](const QString &startError) {
+        if (!procs_.contains(id))
+            return;  // already handled (errorOccurred and finished can both fire)
+        procs_.remove(id);
+        p->deleteLater();
+        Job *job = find(id);
+        StepRecord &r = job->steps[index];
+        r.finished = QDateTime::currentDateTimeUtc();
+        if (!startError.isEmpty()) {
+            r.error = startError;
+            finish(*job, "failed", startError);
+            return;
+        }
+        r.ran = true;
+        const bool crashed = p->exitStatus() != QProcess::NormalExit;
+        r.exitCode = crashed ? -1 : p->exitCode();
+        if (job->cancelRequested && (crashed || r.exitCode != 0)) {
+            finish(*job, "cancelled", "Cancelled while running: " + r.description);
+        } else if (crashed || r.exitCode != 0) {
+            r.error = crashed ? QStringLiteral("terminated by a signal") : QStringLiteral("exit status %1").arg(r.exitCode);
+            finish(*job, "failed", QStringLiteral("%1: %2").arg(r.description, r.err.trimmed().isEmpty() ? r.error : r.err.trimmed()));
+        } else if (job->cancelRequested) {
+            finish(*job, "cancelled", "Cancelled after: " + r.description);
+        } else {
+            runStep(id, index + 1);
+        }
+    };
+    connect(p, &QProcess::finished, this, [done] { done({}); });
+    connect(p, &QProcess::errorOccurred, this, [done, p](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart)
+            done(p->errorString());
+    });
+    p->start(prog, rec.argv.mid(1));
+}
+
+void JobManager::finish(Job &job, const QString &state, const QString &error)
+{
+    job.state = state;
+    job.error = error;
+    job.finished = QDateTime::currentDateTimeUtc();
+    QJsonObject rec = job.toJson();
+    rec.insert("event", "job.finished");
+    QString jerr;
+    if (!journal_->write(rec, &jerr))
+        job.error += (job.error.isEmpty() ? "" : " — ") + jerr;
+    const QString id = job.id;
+    emit changed();
+    emit jobFinished(id);
+    pump();
+}
+
+bool JobManager::cancel(const QString &jobId, QString *error)
+{
+    Job *j = find(jobId);
+    if (!j || j->done()) {
+        *error = "no such running job";
+        return false;
+    }
+    if (j->state == "queued") {
+        finish(*j, "cancelled");
+        return true;
+    }
+    if (QProcess *p = procs_.value(jobId)) {
+        int index = 0;
+        while (index < j->steps.size() - 1 && j->steps[index].finished.isValid())
+            ++index;
+        if (!j->plan.steps.value(index).cancelSafe) {
+            *error = QStringLiteral("'%1' cannot be interrupted safely; the job will stop after it.").arg(j->steps[index].description);
+            j->cancelRequested = true;
+            return false;
+        }
+        j->cancelRequested = true;
+        p->terminate();
+        return true;
+    }
+    j->cancelRequested = true;
+    return true;
+}
+
+}  // namespace storm

@@ -1,0 +1,30 @@
+#!/bin/sh
+
+# PROVIDE: stormd
+# REQUIRE: DAEMON devd
+# KEYWORD: shutdown
+#
+# rc.conf:
+#   stormd_enable="YES"
+#   stormd_read_group="operator"   # may connect and read the topology
+#   stormd_admin_group=""          # may execute plans; empty = root only
+
+. /etc/rc.subr
+
+name="stormd"
+rcvar="stormd_enable"
+
+load_rc_config $name
+: ${stormd_enable:="NO"}
+: ${stormd_read_group:="operator"}
+: ${stormd_admin_group:=""}
+
+pidfile="/var/run/${name}.pid"
+procname="/usr/local/sbin/stormd"
+command="/usr/sbin/daemon"
+command_args="-f -S -T stormd -p ${pidfile} ${procname} --read-group ${stormd_read_group}"
+if [ -n "${stormd_admin_group}" ]; then
+	command_args="${command_args} --admin-group ${stormd_admin_group}"
+fi
+
+run_rc_command "$1"

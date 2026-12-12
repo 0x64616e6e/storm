@@ -61,7 +61,7 @@ static QVector<RawMount> readMounts()
     return out;
 }
 
-static QJsonObject probeHealth(const QString &disk, bool privileged)
+static QJsonObject probeHealth(const QString &disk, bool privileged, const QString &nvmeController)
 {
     const bool nvme = disk.startsWith("nda") || disk.startsWith("nvd");
     if (!nvme && !disk.startsWith("ada") && !disk.startsWith("da"))
@@ -76,7 +76,9 @@ static QJsonObject probeHealth(const QString &disk, bool privileged)
             return h;
     }
     if (nvme && !resolveTool("nvmecontrol").isEmpty()) {
-        const RunResult r = runCommand({"nvmecontrol", "logpage", "-p", "2", disk}, 10000);
+        if (nvmeController.isEmpty())
+            return unknownHealth("NVMe controller could not be determined from CAM discovery data");
+        const RunResult r = runCommand({"nvmecontrol", "logpage", "-p", "2", nvmeController}, 10000);
         if (r.ok())
             return parseNvmeHealthLog(QString::fromUtf8(r.out));
         return unknownHealth("nvmecontrol: " + QString::fromUtf8(r.err).simplified());
@@ -165,6 +167,7 @@ RawInputs Collector::collect()
         healthAt_ = QDateTime::currentDateTimeUtc();
     }
     const bool haveFstyp = !resolveTool("fstyp").isEmpty();
+    const QHash<QString, QString> nvmeControllers = parseCamNvmeControllers(in.camDevlist);
     for (const GeomClass &c : parseGeomXml(in.geomXml)) {
         for (const GeomGeom &g : c.geoms) {
             for (const GeomProvider &p : g.providers) {
@@ -180,7 +183,7 @@ RawInputs Collector::collect()
                             in.deleteMethod.insert(p.name, QString::fromLatin1(buf).trimmed());
                     }
                     if (!healthCache_.contains(p.name))
-                        healthCache_.insert(p.name, probeHealth(p.name, in.privileged));
+                        healthCache_.insert(p.name, probeHealth(p.name, in.privileged, nvmeControllers.value(p.name)));
                 }
                 const QByteArray dev = ("/dev/" + p.name).toLocal8Bit();
                 if (!haveFstyp || p.mediasize == 0 || access(dev.constData(), R_OK) != 0)

@@ -202,13 +202,22 @@ private slots:
 
     void camTransport()
     {
-        const auto m = parseCamDevlist(
+        const QString text =
             "scbus0 on ahcich0 bus 0:\n<Samsung SSD 860 EVO 1TB RVT04B6Q>  at scbus0 target 0 lun 0 (pass0,ada0)\n"
             "<>                                 at scbus0 target -1 lun ffffffff ()\n"
-            "scbus7 on umass-sim0 bus 0:\n<USB SanDisk 3.2Gen1 1.00>         at scbus7 target 0 lun 0 (da0,pass2)\n");
+            "scbus7 on umass-sim0 bus 0:\n<USB SanDisk 3.2Gen1 1.00>         at scbus7 target 0 lun 0 (da0,pass2)\n"
+            "scbus8 on nvme0 bus 0:\n<Force MP510>                            at scbus8 target 0 lun 1 (pass3,nda0)\n"
+            "scbus9 on nvme2 bus 0:\n<Other NVMe>                             at scbus9 target 0 lun 3 (nvd7,pass4)\n";
+        const auto m = parseCamDevlist(text);
         QCOMPARE(m.value("ada0"), QString("SATA"));
         QCOMPARE(m.value("da0"), QString("USB"));
+        QCOMPARE(m.value("nda0"), QString("NVMe"));
         QVERIFY(!m.contains("pass0"));
+        const auto controllers = parseCamNvmeControllers(text);
+        QCOMPARE(controllers.value("nda0"), QString("nvme0"));
+        QCOMPARE(controllers.value("nvd7"), QString("nvme2"));
+        QVERIFY(!controllers.contains("ada0"));
+        QVERIFY(!controllers.contains("pass3"));
     }
 
     void layoutFindsFreeSpaceAndMisalignment()

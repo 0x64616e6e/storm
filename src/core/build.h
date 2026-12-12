@@ -35,6 +35,8 @@ QVector<QJsonObject> parseZpoolImport(const QString &text);
 
 // device name -> transport ("SATA", "USB", ...), from `camcontrol devlist -v`.
 QHash<QString, QString> parseCamDevlist(const QString &text);
+// NVMe namespace device name -> controller device name, from the same data.
+QHash<QString, QString> parseCamNvmeControllers(const QString &text);
 // Best guess from the driver name alone; clearly weaker than CAM data.
 QString guessTransport(const QString &diskName, const QString &descr);
 

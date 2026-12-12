@@ -167,11 +167,12 @@ static QString simTransport(QString sim)
     return map.value(sim, QStringLiteral("SCSI (%1)").arg(sim));
 }
 
-QHash<QString, QString> parseCamDevlist(const QString &text)
+static void parseCam(const QString &text, QHash<QString, QString> *transports,
+                     QHash<QString, QString> *nvmeControllers)
 {
     static const QRegularExpression bus(R"(^scbus\d+ on (\S+) bus \d+)");
     static const QRegularExpression dev(R"(\(([^)]+)\)\s*$)");
-    QHash<QString, QString> out;
+    static const QRegularExpression nvme(R"(^nvme\d+$)");
     QString sim;
     for (const QString &line : text.split('\n')) {
         auto m = bus.match(line);
@@ -182,10 +183,28 @@ QHash<QString, QString> parseCamDevlist(const QString &text)
         m = dev.match(line);
         if (!m.hasMatch() || sim.isEmpty() || !line.startsWith('<'))
             continue;
-        for (const QString &name : m.captured(1).split(','))
-            if (!name.startsWith("pass"))
-                out.insert(name, simTransport(sim));
+        for (const QString &name : m.captured(1).split(',')) {
+            if (name.startsWith("pass"))
+                continue;
+            if (transports)
+                transports->insert(name, simTransport(sim));
+            if (nvmeControllers && nvme.match(sim).hasMatch())
+                nvmeControllers->insert(name, sim);
+        }
     }
+}
+
+QHash<QString, QString> parseCamDevlist(const QString &text)
+{
+    QHash<QString, QString> out;
+    parseCam(text, &out, nullptr);
+    return out;
+}
+
+QHash<QString, QString> parseCamNvmeControllers(const QString &text)
+{
+    QHash<QString, QString> out;
+    parseCam(text, nullptr, &out);
     return out;
 }
 

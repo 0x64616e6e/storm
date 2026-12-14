@@ -2291,6 +2291,7 @@ private slots:
         };
         const QString archive = "15451357997522795478";
         QCOMPARE(argv(archive, {}), QStringList({"zpool", "import", archive}));
+        QCOMPARE(argv(archive, {{"remember", false}}), QStringList({"zpool", "import", "-o", "cachefile=none", archive}));
         QCOMPARE(argv(archive, {{"name", "vault"}, {"altroot", "/mnt"}, {"readonly", true}}),
                  QStringList({"zpool", "import", "-o", "readonly=on", "-R", "/mnt", archive, "vault"}));
         QVERIFY(argv(archive, {{"altroot", "/nonexistent"}})[0].contains("not an existing directory"));
@@ -2358,6 +2359,10 @@ private slots:
         p = plan({{"layout", "single device or stripe (no redundancy)"}, {"devices", pick({"ada4"})}, {"mountpoint", "/data"}});
         QCOMPARE(p.steps[0].argv, QStringList({"zpool", "create", "-o", "ashift=12", "-m", "/data", "newpool", "/dev/ada4"}));
         QVERIFY(!p.warnings.filter("no redundancy").isEmpty());
+        // A pool that should not come back by itself is kept out of the system's pool cache.
+        p = plan({{"layout", "single device or stripe (no redundancy)"}, {"devices", pick({"ada4"})}, {"remember", false}});
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "create", "-o", "ashift=12", "-o", "cachefile=none", "newpool", "/dev/ada4"}));
+        QVERIFY(!p.changes.filter("has to be imported by hand").isEmpty());
         p = plan({{"layout", "single device or stripe (no redundancy)"}, {"devices", pick({"ada4"})}, {"ashift", "automatic"}});
         QCOMPARE(p.steps[0].argv, QStringList({"zpool", "create", "newpool", "/dev/ada4"}));
         QVERIFY(!p.warnings.filter("cannot be changed after the pool is created").isEmpty());

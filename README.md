@@ -49,6 +49,7 @@ then limited and commands fail with permission errors):
 | `src/core/collect.*` | Reads those raw inputs from the running system |
 | `src/core/layout.*` | Partition layout with free space, alignment, topology warnings |
 | `src/core/plan.*` | Context-sensitive actions, plans, revalidation |
+| `src/core/fstab.*` | `/etc/fstab` as an editable document that preserves untouched lines |
 | `src/core/capabilities.*` | Optional tools and drivers, with install hints |
 | `src/core/engine.*`, `watcher.*` | Background discovery, devd and mount-table events |
 | `src/core/protocol.h` | Wire protocol (versioned JSON lines over a Unix socket) |
@@ -79,10 +80,10 @@ classes, ZFS pools / vdevs / datasets / snapshots / clones, dataset properties
 with their source, mounts, swap, health (smartctl or nvmecontrol), capability
 detection, warnings.
 
-Operations: mount, unmount, ZFS snapshot (optionally recursive), start a
-scrub. Formatting, partitioning, fstab editing and every destructive operation
-are not implemented yet; the plan format already carries the typed
-confirmation they will need.
+Operations: mount, unmount, add and remove /etc/fstab entries, ZFS snapshot
+(optionally recursive), start a scrub, destroy a partition table. Formatting,
+creating partitions and the other destructive operations are not implemented
+yet.
 
 ## License
 

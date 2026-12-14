@@ -201,7 +201,7 @@ QString contentOf(const Topology &t, const QString &id)
     return c;
 }
 
-QStringList mountsOf(const Topology &t, const QString &id)
+static QStringList attachedOf(const Topology &t, const QString &id, const QString &kind)
 {
     const Node *n = t.node(id);
     if (!n)
@@ -217,10 +217,13 @@ QStringList mountsOf(const Topology &t, const QString &id)
     QStringList out;
     for (const QString &g : group)
         for (const QString &a : t.above(g))
-            if (t.node(a)->kind == "mount" && !out.contains(a))
+            if (t.node(a)->kind == kind && !out.contains(a))
                 out << a;
     return out;
 }
+
+QStringList mountsOf(const Topology &t, const QString &id) { return attachedOf(t, id, "mount"); }
+QStringList fstabOf(const Topology &t, const QString &id) { return attachedOf(t, id, "fstab"); }
 
 QStringList rootDisks(const Topology &t, const QString &id)
 {

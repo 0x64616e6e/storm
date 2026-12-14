@@ -26,6 +26,7 @@ struct StepRecord {
     int exitCode = -1;
     QString out, err, error;
     QString capture, savedTo;  // stdout saved as a backup file
+    QJsonObject edit;          // file edit done by stormd instead of a command
     QDateTime started, finished;
 };
 
@@ -58,6 +59,7 @@ public:
     // Returns the job id, or an empty string and *error.
     QString submit(const Plan &plan, const QString &user, uint uid, QString *error);
     bool cancel(const QString &jobId, QString *error);
+    void setFstabPath(const QString &path) { fstabPath_ = path; }  // for tests
     QJsonArray toJson() const;
     const Job *job(const QString &id) const;
 
@@ -72,10 +74,12 @@ private:
     void runStep(const QString &id, int index);
     void finish(Job &job, const QString &state, const QString &error = {});
     QString saveBackup(const Job &job, const StepRecord &step, QString *error) const;
+    bool applyFstabEdit(const Job &job, StepRecord &step, QString *error) const;
 
     FreshTopology fresh_;
     Validator validate_;
     Journal *journal_;
+    QString fstabPath_ = QStringLiteral("/etc/fstab");
     QVector<Job> jobs_;
     QHash<QString, QProcess *> procs_;
 };

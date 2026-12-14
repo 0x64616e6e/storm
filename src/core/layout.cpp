@@ -95,6 +95,15 @@ QVector<Warning> topologyWarnings(const Topology &t)
             if (dataTypes.size() > 1)
                 w.push_back({n.id, "warning", QStringLiteral("Pool %1 mixes data vdev types (%2)")
                                                   .arg(n.name, QStringList(dataTypes.values()).join(", "))});
+        } else if (n.kind == "fstab") {
+            if (n.attrs.value("missing").toBool()) {
+                const QStringList opts = n.str("options").split(QLatin1Char(','));
+                const bool tolerant = opts.contains("noauto") || opts.contains("failok");
+                w.push_back({n.id, tolerant ? "info" : "warning",
+                             QStringLiteral("/etc/fstab line %1 (%2) refers to %3, which does not exist now.%4")
+                                 .arg(n.num("line")).arg(n.name, n.str("device"),
+                                      tolerant ? QString() : QStringLiteral(" If it is still missing at boot, startup stops in single-user mode."))});
+            }
         } else if (n.kind == "vdev") {
             if (n.num("read_errors") + n.num("write_errors") + n.num("checksum_errors") > 0)
                 w.push_back({n.id, "warning", QStringLiteral("vdev %1: %2 read, %3 write, %4 checksum errors")

@@ -1,5 +1,6 @@
 #include "jobs.h"
 
+#include "core/fstab.h"
 #include "core/runner.h"
 
 #include <QDir>
@@ -7,6 +8,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QUuid>
 
 namespace storm {
@@ -44,7 +46,7 @@ QJsonObject Job::toJson() const
     for (const StepRecord &s : steps)
         ss.append(QJsonObject{{"description", s.description}, {"argv", QJsonArray::fromStringList(s.argv)},
                               {"ran", s.ran}, {"exitCode", s.exitCode}, {"stdout", s.out}, {"stderr", s.err},
-                              {"error", s.error}, {"savedTo", s.savedTo}, {"started", stamp(s.started)}, {"finished", stamp(s.finished)}});
+                              {"error", s.error}, {"savedTo", s.savedTo}, {"edit", s.edit}, {"started", stamp(s.started)}, {"finished", stamp(s.finished)}});
     return {{"id", id}, {"state", state}, {"op", plan.op}, {"target", plan.target}, {"title", plan.title},
             {"params", plan.params}, {"user", user}, {"uid", static_cast<qint64>(uid)}, {"error", error},
             {"queued", stamp(queued)}, {"started", stamp(started)}, {"finished", stamp(finished)}, {"steps", ss}};
@@ -94,6 +96,7 @@ QString JobManager::submit(const Plan &plan, const QString &user, uint uid, QStr
         r.description = s.description;
         r.argv = s.argv;
         r.capture = s.capture;
+        r.edit = s.edit;
         j.steps << r;
     }
     // No audit trail, no execution.
@@ -167,6 +170,22 @@ void JobManager::runStep(const QString &id, int index)
     }
     StepRecord &rec = j->steps[index];
     rec.started = QDateTime::currentDateTimeUtc();
+    if (!rec.edit.isEmpty()) {
+        QString why;
+        const bool ok = applyFstabEdit(*j, rec, &why);
+        rec.ran = true;
+        rec.exitCode = ok ? 0 : 1;
+        rec.finished = QDateTime::currentDateTimeUtc();
+        if (!ok) {
+            rec.error = why;
+            finish(*j, "failed", QStringLiteral("%1: %2. /etc/fstab was not changed.").arg(rec.description, why));
+        } else if (j->cancelRequested) {
+            finish(*j, "cancelled", "Cancelled after: " + rec.description);
+        } else {
+            runStep(id, index + 1);
+        }
+        return;
+    }
     const QString prog = rec.argv.isEmpty() ? QString() : resolveTool(rec.argv.first());
     if (prog.isEmpty()) {
         rec.error = QStringLiteral("tool not found: %1").arg(rec.argv.value(0));
@@ -253,6 +272,59 @@ QString JobManager::saveBackup(const Job &job, const StepRecord &step, QString *
         return {};
     }
     return path;
+}
+
+// Applies one reviewed change to /etc/fstab: re-reads the file, changes only
+// the one line, saves a copy of the old contents, then replaces the file
+// atomically. Any surprise leaves the file as it was.
+bool JobManager::applyFstabEdit(const Job &job, StepRecord &step, QString *error) const
+{
+    QFile in(fstabPath_);
+    if (!in.open(QIODevice::ReadOnly)) {
+        *error = QStringLiteral("cannot read %1: %2").arg(fstabPath_, in.errorString());
+        return false;
+    }
+    const QByteArray original = in.readAll();
+    const QFile::Permissions perms = in.permissions();
+    in.close();
+    const QString text = QString::fromUtf8(original);
+    if (text.toUtf8() != original) {
+        *error = "the file contains bytes STORM cannot preserve exactly; edit it by hand";
+        return false;
+    }
+    Fstab f = Fstab::parse(text);
+    const QString action = step.edit.value("action").toString(), line = step.edit.value("line").toString();
+    if (action == "add") {
+        const Fstab::Line parsed = Fstab::parse(line + '\n').lines().value(0);
+        if (!parsed.isEntry || Fstab::format(parsed.entry) != line) {
+            *error = "the new entry is not a well-formed fstab line";
+            return false;
+        }
+        if (!f.add(parsed.entry, error))
+            return false;
+    } else if (action == "remove") {
+        if (!f.removeLine(line, error))
+            return false;
+    } else {
+        *error = QStringLiteral("unknown edit '%1'").arg(action);
+        return false;
+    }
+    if (!original.isEmpty()) {
+        StepRecord copy;
+        copy.capture = "fstab";
+        copy.out = text;
+        step.savedTo = saveBackup(job, copy, error);
+        if (step.savedTo.isEmpty())
+            return false;
+    }
+    QSaveFile out(fstabPath_);
+    const QByteArray updated = f.text().toUtf8();
+    if (!out.open(QIODevice::WriteOnly) || out.write(updated) != updated.size() || !out.setPermissions(perms) || !out.commit()) {
+        *error = QStringLiteral("cannot write %1: %2").arg(fstabPath_, out.errorString());
+        return false;
+    }
+    step.out = QStringLiteral("%1 %2\n").arg(action == "add" ? "+" : "-", line);
+    return true;
 }
 
 void JobManager::finish(Job &job, const QString &state, const QString &error)

@@ -1,8 +1,11 @@
 #include "build.h"
 
+#include "fstab.h"
+
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QSet>
 #include <QXmlStreamReader>
 
 namespace storm {
@@ -386,6 +389,42 @@ struct Builder {
         }
     }
 
+    void fstab()
+    {
+        QSet<QString> listed;
+        int lineNo = 0;
+        const Fstab table = Fstab::parse(in.fstab);  // must outlive the loop
+        for (const Fstab::Line &l : table.lines()) {
+            ++lineNo;
+            if (!l.isEntry)
+                continue;
+            const FstabEntry &e = l.entry;
+            QString lower;
+            bool missing = false;
+            if (e.fstype == "zfs") {
+                lower = "dataset:" + e.device;
+            } else if (e.device.startsWith("/dev/")) {
+                lower = provider(e.device);
+                missing = lower.isEmpty();
+            }
+            const QString id = t.add("fstab", e.isSwap() ? "swap on " + e.device : e.mountpoint, QJsonObject{
+                {"device", e.device}, {"mountpoint", e.mountpoint}, {"fstype", e.fstype},
+                {"options", e.options}, {"dump", e.dump}, {"pass", e.pass},
+                {"line", lineNo}, {"raw", l.raw}, {"missing", missing}});
+            t.link(lower, id, "fstab");
+            if (!e.isSwap())
+                listed << e.mountpoint;
+        }
+        for (const Node &n : QVector<Node>(t.nodes())) {
+            if (n.kind != "mount")
+                continue;
+            t.setAttr(n.id, "persistent", listed.contains(n.name) ? "yes — listed in /etc/fstab"
+                                          : n.str("fstype") == "zfs" ? "yes — ZFS mountpoint property"
+                                          : n.str("source").startsWith("/dev/") ? "no — only until unmounted or the next reboot"
+                                          : "not listed in /etc/fstab");
+        }
+    }
+
     void vdevs(const QString &pool, const QJsonObject &children, const QString &parent, const QString &cls)
     {
         for (const QJsonValue &cv : children) {
@@ -511,6 +550,7 @@ Topology buildTopology(const RawInputs &in)
     b.geom();
     b.zfs();     // before mounts so dataset nodes exist
     b.mounts();
+    b.fstab();
     b.content();
     b.t.setAttr(b.t.add("meta", "discovery"), "privileged", in.privileged);
     if (!in.errors.isEmpty())

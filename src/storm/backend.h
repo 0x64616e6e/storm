@@ -22,6 +22,8 @@ public:
     virtual void requestPlan(const QString &op, const QString &target, const QJsonObject &params) = 0;
     virtual void execute(const QString &planId, const QString &confirmation) = 0;
     virtual void requestProperties(const QString &dataset) = 0;
+    virtual void cancelJob(const QString &jobId) { Q_UNUSED(jobId); }
+    virtual void requestHistory() {}  // finished jobs from the audit journal; admins only
 
 signals:
     void topologyChanged();
@@ -29,6 +31,7 @@ signals:
     void statusChanged();
     void planReady(const storm::Plan &plan);
     void propertiesReady(const QString &dataset, const QJsonArray &properties);
+    void historyReady(const QJsonArray &records);
     void jobSubmitted(const QString &jobId);
     void failed(const QString &message);
 
@@ -47,6 +50,8 @@ public:
     QString description() const override;
     QString cannotExecuteReason() const override;
     void refresh() override;
+    void cancelJob(const QString &jobId) override;
+    void requestHistory() override;
     void requestPlan(const QString &op, const QString &target, const QJsonObject &params) override;
     void execute(const QString &planId, const QString &confirmation) override;
     void requestProperties(const QString &dataset) override;

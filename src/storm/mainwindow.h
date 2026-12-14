@@ -42,6 +42,8 @@ private:
     void showPlan(const storm::Plan &plan);
     void renderPlan();
     void showJobs();
+    void updateCancelButton();
+    void showHistory(const QJsonArray &records);
     void showWarnings();
     void startAction(const storm::Action &a, const QJsonObject &preset = {});
     QString tableOwner_;
@@ -65,5 +67,7 @@ private:
     QVBoxLayout *opsLayout_;
     QCheckBox *showCommands_;
     QLabel *confirmLabel_, *execNote_;
-    QPushButton *exec_, *discard_;
+    QPushButton *exec_, *discard_, *cancel_;
+    QTreeWidget *history_;
+    QLineEdit *historyFilter_;
 };

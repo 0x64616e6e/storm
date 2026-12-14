@@ -13,6 +13,8 @@ class Journal {
 public:
     explicit Journal(const QString &path) : path_(path) {}
     bool write(QJsonObject record, QString *error = nullptr);
+    // The most recent finished jobs, oldest first.
+    QJsonArray history(int limit) const;
     const QString &path() const { return path_; }
     QString backupDir() const;  // saved partition tables and fstab copies live beside the journal
 
@@ -64,6 +66,7 @@ public:
     bool cancel(const QString &jobId, QString *error);
     void setFstabPath(const QString &path) { fstabPath_ = path; }  // for tests
     QJsonArray toJson() const;
+    QJsonArray history(int limit) const { return journal_->history(limit); }
     const Job *job(const QString &id) const;
 
 signals:

@@ -24,6 +24,7 @@ int main(int argc, char **argv)
         // Development aids: render one view to an image and exit.
         {"select", "Node id to select at startup.", "id"},
         {"tab", "Detail tab to show at startup (0-4).", "n"},
+        {"panel", "Bottom panel tab to show at startup (0-3).", "n"},
         {"screenshot", "Save the window to this image file and exit.", "file"},
     });
     cli.process(app);
@@ -53,6 +54,9 @@ int main(int argc, char **argv)
                 if (cli.isSet("tab"))
                     if (auto *tabs = w.findChild<QTabWidget *>("details"))
                         tabs->setCurrentIndex(cli.value("tab").toInt());
+                if (cli.isSet("panel"))
+                    if (auto *panel = w.findChild<QTabWidget *>("panel"))
+                        panel->setCurrentIndex(cli.value("panel").toInt());
                 if (cli.isSet("screenshot"))
                     QTimer::singleShot(600, &w, [&] {
                         w.grab().save(cli.value("screenshot"));

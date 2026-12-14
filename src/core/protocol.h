@@ -6,7 +6,7 @@
 //   event     {"v":1,"event":"topology.changed","data":{...}}
 //
 // Methods: hello, topology.get, capabilities.get, zfs.properties,
-//          plan.create, plan.execute, jobs.list, jobs.cancel
+//          plan.create, plan.execute, jobs.list, jobs.cancel, audit.list
 // Events:  topology.changed, jobs.changed
 #pragma once
 

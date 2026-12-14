@@ -48,8 +48,8 @@ then limited and commands fail with permission errors):
 | `src/core/build.*` | Pure construction of the graph from raw inputs (GEOM XML, mounts, ZFS, CAM, health) |
 | `src/core/collect.*` | Reads those raw inputs from the running system |
 | `src/core/layout.*` | Partition layout with free space, alignment, topology warnings |
-| `src/core/plan.*` | Context-sensitive actions, plans, revalidation |
-| `src/core/plan.cpp` (`kFormats`) | The table of filesystems STORM can create |
+| `src/core/plan.*` | Plan format, action list, dispatch, revalidation |
+| `src/core/plan_*.cpp` | The operations, one file per area: mount and fstab, ZFS, partitions, filesystems, maintenance |
 | `src/core/ext.*` | Which ext2/3/4 feature flags FreeBSD's driver accepts, from the kernel source |
 | `src/core/fstab.*` | `/etc/fstab` as an editable document that preserves untouched lines |
 | `src/core/capabilities.*` | Optional tools and drivers, with install hints |
@@ -88,9 +88,10 @@ BSD), destroy, save, restore a saved one, repair a corrupt one; partitions:
 add in free space, delete, resize, change type or label; format as UFS, FAT,
 ext2/3/4, NTFS or exFAT
 (optionally mounting and adding to fstab in the same plan); mount NTFS and
-exFAT through FUSE; check and repair all five; resize ext filesystems;
+exFAT through FUSE; check and repair all five; resize ext filesystems; grow and
+tune UFS; change filesystem labels;
 swap on and off.
-Growing UFS,
+The GUI can cancel jobs and browse the audit history. TRIM operations,
 installing boot code and the remaining destructive operations are not implemented
 yet.
 

@@ -826,7 +826,21 @@ void MainWindow::showOperations(const Node &n)
         opsLayout_->addWidget(new QLabel("No operations are available for this kind of object in this version of STORM."));
         return;
     }
-    for (const Action &a : actions) {
+    // Everyday actions first; the ones needing extra care sit under their own heading.
+    QVector<Action> ordered;
+    for (const Action &a : actions)
+        if (!a.advanced)
+            ordered << a;
+    const int everyday = ordered.size();
+    for (const Action &a : actions)
+        if (a.advanced)
+            ordered << a;
+    for (int i = 0; i < ordered.size(); ++i) {
+        const Action &a = ordered[i];
+        if (i == everyday) {
+            auto *heading = new QLabel("<br><b>Advanced</b> — for when the normal action cannot work. Read the plan carefully.");
+            opsLayout_->addWidget(heading);
+        }
         auto *row = new QWidget;
         auto *l = new QHBoxLayout(row);
         l->setContentsMargins(0, 0, 0, 0);

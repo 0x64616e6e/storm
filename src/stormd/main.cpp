@@ -1,6 +1,7 @@
 #include "service.h"
 
 #include "core/capabilities.h"
+#include "core/holders.h"
 #include "core/protocol.h"
 
 #include <QCommandLineParser>
@@ -45,7 +46,7 @@ int main(int argc, char **argv)
         [&engine](const storm::Plan &p, const storm::Topology &t) {
             storm::PlanContext ctx;
             ctx.capabilities = engine.capabilities();
-            ctx.dirExists = [](const QString &d) { return QFileInfo(d).isDir(); };
+            storm::useSystemChecks(ctx);
             return storm::validatePlan(p, t, ctx);
         },
         &journal);

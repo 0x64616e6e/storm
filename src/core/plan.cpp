@@ -140,6 +140,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         partitionActions(t, *n, out);
         formatActions(t, *n, out);
         maintenanceActions(t, *n, out);
+        trimActions(t, *n, out);
         const QStringList entries = fstabOf(t, nodeId);
         const QString content = contentOf(t, nodeId);
         if (entries.isEmpty() && (!content.isEmpty() || !n->attrs.value("table").isObject())) {
@@ -210,6 +211,9 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "fs.check") planFsCheck(t, *n, params, p);
     else if (op == "fs.label") planFsLabel(t, *n, params, p);
     else if (op == "ufs.grow") planUfsGrow(t, *n, p);
+    else if (op == "trim.device") planTrimDevice(t, *n, p);
+    else if (op == "trim.free") planTrimFree(t, *n, params, p);
+    else if (op == "ufs.trimfree") planUfsTrimFree(t, *n, p);
     else if (op == "ufs.tune") planUfsTune(t, *n, params, p);
     else if (op == "ext.resize") planExtResize(t, *n, params, p);
     else if (op == "swap.on") planSwapOn(t, *n, params, p);

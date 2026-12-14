@@ -6,6 +6,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QRegularExpression>
 
 #include <sys/param.h>
 #include <sys/module.h>
@@ -146,6 +147,16 @@ RawInputs Collector::collect()
         for (const GeomGeom &g : c.geoms) {
             for (const GeomProvider &p : g.providers) {
                 if (c.name == "DISK") {
+                    // CAM publishes how each ATA/SCSI disk discards blocks; readable without privileges.
+                    static const QRegularExpression unit(QStringLiteral("^(ada|da)(\\d+)$"));
+                    const auto m = unit.match(p.name);
+                    if (m.hasMatch()) {
+                        char buf[64] = {0};
+                        size_t len = sizeof(buf) - 1;
+                        const QByteArray oid = QStringLiteral("kern.cam.%1.%2.delete_method").arg(m.captured(1), m.captured(2)).toLatin1();
+                        if (sysctlbyname(oid.constData(), buf, &len, nullptr, 0) == 0)
+                            in.deleteMethod.insert(p.name, QString::fromLatin1(buf).trimmed());
+                    }
                     if (!healthCache_.contains(p.name))
                         healthCache_.insert(p.name, probeHealth(p.name, in.privileged));
                 }

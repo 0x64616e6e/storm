@@ -49,7 +49,7 @@ then limited and commands fail with permission errors):
 | `src/core/collect.*` | Reads those raw inputs from the running system |
 | `src/core/layout.*` | Partition layout with free space, alignment, topology warnings |
 | `src/core/plan.*` | Plan format, action list, dispatch, revalidation |
-| `src/core/plan_*.cpp` | The operations, one file per area: mount and fstab, ZFS, partitions, filesystems, maintenance |
+| `src/core/plan_*.cpp` | The operations, one file per area: mount and fstab, ZFS, partitions, filesystems, maintenance, TRIM |
 | `src/core/ext.*` | Which ext2/3/4 feature flags FreeBSD's driver accepts, from the kernel source |
 | `src/core/holders.*` | What is using a mounted filesystem: processes, memory disks, jails, NFS exports |
 | `src/core/fstab.*` | `/etc/fstab` as an editable document that preserves untouched lines |
@@ -93,7 +93,9 @@ ext2/3/4, NTFS or exFAT
 exFAT through FUSE; check and repair all five; resize ext filesystems; grow and
 tune UFS; change filesystem labels;
 swap on and off.
-The GUI can cancel jobs and browse the audit history. TRIM operations,
+TRIM: discard a whole provider, a free region of a partition table, or the free
+space inside UFS. The GUI can cancel jobs and browse the audit history. Device
+rescan and power,
 installing boot code and the remaining destructive operations are not implemented
 yet.
 

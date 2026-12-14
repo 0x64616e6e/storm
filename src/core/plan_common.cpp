@@ -125,7 +125,14 @@ QStringList inUseReasons(const Topology &t, const Node &n)
     QStringList pools;
     for (const QString &id : stack) {
         const Node *a = t.node(id);
-        if (a->kind == "mount" && a->str("fstype") != "zfs" && !t.below(id).isEmpty() && t.node(t.below(id).first())->kind != "mount")
+        // A mount counts only if the device it is mounted *from* is this node or built on it.
+        // Being reachable through the mount hierarchy (mounted inside one of our filesystems)
+        // does not make it ours: /boot/efi sits below / without living on the root pool's disk.
+        bool mountedFromHere = false;
+        if (a->kind == "mount" && a->str("fstype") != "zfs")
+            for (const QString &source : t.below(id))
+                mountedFromHere = mountedFromHere || (t.node(source)->kind != "mount" && (source == n.id || stack.contains(source)));
+        if (mountedFromHere)
             why << QStringLiteral("Unmount %1 first (mounted from %2).").arg(a->name, a->str("source"));
         else if (a->kind == "swap")
             why << QStringLiteral("Turn off swap on %1 first.").arg(a->name);

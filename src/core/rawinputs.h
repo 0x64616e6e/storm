@@ -36,6 +36,7 @@ struct RawInputs {
     QJsonArray capabilities;              // detectCapabilities(); empty in tests means "assume present"
     bool privileged = false;
     bool fusefsLoaded = false;            // the FUSE kernel module is present
+    QHash<QString, QString> deleteMethod; // disk name -> kern.cam.<driver>.<unit>.delete_method
     QStringList errors;
 };
 

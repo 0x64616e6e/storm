@@ -613,6 +613,13 @@ void MainWindow::showNode()
         addRow(summary_, {"ZFS snapshots", QString::number(t.ofKind("snapshot").size())});
         addRow(summary_, {"Mounted filesystems", QString::number(t.ofKind("mount").size())});
         addRow(summary_, {"Active swap devices", QString::number(t.ofKind("swap").size())});
+        if (const Node *meta = t.node("meta:discovery")) {
+            // Which kinds of label become /dev nodes is decided by kernel tunables (kern.geom.label.*.enable).
+            if (!meta->str("labelsShown").isEmpty())
+                addRow(summary_, {"Label kinds shown under /dev", meta->str("labelsShown")});
+            if (!meta->str("labelsHidden").isEmpty())
+                addRow(summary_, {"Label kinds turned off", meta->str("labelsHidden") + "  (kern.geom.label.<kind>.enable in /boot/loader.conf)"});
+        }
         if (const Node *meta = t.node("meta:discovery"))
             addRow(summary_, {"Discovery", meta->attrs.value("privileged").toBool()
                                   ? "Privileged (full detail)"

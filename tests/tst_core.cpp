@@ -1125,6 +1125,95 @@ private slots:
         QVERIFY(ops(t, "partition:ada0p1").isEmpty());
     }
 
+    void bootCodeAndAttributes()
+    {
+        RawInputs in = inputs();
+        // Turn ada1p2 into a BIOS boot partition; ada1 also carries a freebsd-zfs partition.
+        QVERIFY(in.geomXml.contains("<type>freebsd-swap</type><label></label><rawuuid>uuid-ada1p2</rawuuid>"));
+        in.geomXml.replace("<type>freebsd-swap</type><label></label><rawuuid>uuid-ada1p2</rawuuid>",
+                           "<type>freebsd-boot</type><label></label><rawuuid>uuid-ada1p2</rawuuid>");
+        const Topology t = buildTopology(in);
+        auto argv = [&](const Topology &topo, const QString &op, const QString &node, const QJsonObject &params) {
+            const Plan p = makePlan(topo, op, node, params, ctx());
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps.last().argv;
+        };
+
+        // GPT: protective MBR code on the disk, the loader into the freebsd-boot partition.
+        Plan p = makePlan(t, "gpart.bootcode", "partition:ada1p2", {}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"gpart", "bootcode", "-b", "/boot/pmbr", "-p", "/boot/gptzfsboot", "-i", "2", "ada1"}));
+        QVERIFY(!p.steps[0].cancelSafe);
+        QVERIFY(!p.warnings.filter("UEFI does not use it").isEmpty());
+        p = makePlan(t, "gpart.bootcode", "partition:ada1p2", {{"loader", "gptboot"}}, ctx());
+        QCOMPARE(p.steps[0].argv[5], QString("/boot/gptboot"));
+        QVERIFY(!p.warnings.filter("gptzfsboot is the usual choice").isEmpty());  // the disk has a ZFS partition
+        for (const char *bad : {"evil", "../../etc/passwd", "mbr", ""})
+            QVERIFY2(argv(t, "gpart.bootcode", "partition:ada1p2", {{"loader", bad}})[0].contains("BLOCKED"), bad);
+
+        // MBR: one sector at the start of the disk.
+        QCOMPARE(argv(t, "gpart.bootcode", "disk:da0", {}), QStringList({"gpart", "bootcode", "-b", "/boot/mbr", "da0"}));
+        QCOMPARE(argv(t, "gpart.bootcode", "disk:da0", {{"loader", "boot0"}}), QStringList({"gpart", "bootcode", "-b", "/boot/boot0", "da0"}));
+        QVERIFY(argv(t, "gpart.bootcode", "disk:ada0", {})[0].contains("BLOCKED"));         // a GPT disk itself
+        QVERIFY(argv(t, "gpart.bootcode", "partition:ada0p1", {})[0].contains("BLOCKED"));  // an EFI partition
+
+        RawInputs bare = in;
+        bare.capabilities = {QJsonObject{{"id", "boot.bios"}, {"available", false}, {"detail", "Missing: /boot/gptzfsboot."}, {"hint", "Part of the FreeBSD base system"}}};
+        QVERIFY(argv(buildTopology(bare), "gpart.bootcode", "partition:ada1p2", {})[0].contains("Missing: /boot/gptzfsboot"));
+
+        // Attributes: only what the scheme has, only a real change, and the table is saved first.
+        p = makePlan(t, "gpart.attribute", "partition:da0s1", {{"attribute", "active"}, {"state", "set"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].capture, QString("gpart-backup-da0"));
+        QCOMPARE(p.steps[1].argv, QStringList({"gpart", "set", "-a", "active", "-i", "1", "da0"}));
+        QVERIFY(argv(t, "gpart.attribute", "partition:da0s1", {{"attribute", "active"}, {"state", "unset"}})[0].contains("does not have the active attribute"));
+        QVERIFY(argv(t, "gpart.attribute", "partition:da0s1", {{"attribute", "bootme"}})[0].contains("Choose one of: active"));
+        QCOMPARE(argv(t, "gpart.attribute", "partition:ada1p1", {{"attribute", "bootonce"}, {"state", "set"}}),
+                 QStringList({"gpart", "set", "-a", "bootonce", "-i", "1", "ada1"}));
+        for (const char *bad : {"bootfailed", "lenovofix", "active", "-F"})
+            QVERIFY2(argv(t, "gpart.attribute", "partition:ada1p1", {{"attribute", bad}})[0].contains("BLOCKED"), bad);
+        QVERIFY(argv(t, "gpart.attribute", "partition:ada1p1", {{"attribute", "bootme"}, {"state", "toggle"}})[0].contains("Choose set or unset"));
+
+        // A partition can carry several attributes at once; all are kept.
+        RawInputs flagged = in;
+        flagged.geomXml.replace("<rawuuid>uuid-da0s1</rawuuid>", "<rawuuid>uuid-da0s1</rawuuid><attrib>active</attrib>");
+        flagged.geomXml.replace("<rawuuid>uuid-ada1p1</rawuuid>", "<rawuuid>uuid-ada1p1</rawuuid><attrib>bootme</attrib><attrib>bootonce</attrib>");
+        const Topology ft = buildTopology(flagged);
+        QCOMPARE(ft.node("partition:ada1p1")->str("attrib"), QString("bootme,bootonce"));
+        QVERIFY(argv(ft, "gpart.attribute", "partition:da0s1", {{"attribute", "active"}, {"state", "set"}})[0].contains("already has the active attribute"));
+        QCOMPARE(argv(ft, "gpart.attribute", "partition:da0s1", {{"attribute", "active"}, {"state", "unset"}}),
+                 QStringList({"gpart", "unset", "-a", "active", "-i", "1", "da0"}));
+        QCOMPARE(argv(ft, "gpart.attribute", "partition:ada1p1", {{"attribute", "bootonce"}, {"state", "unset"}})[1], QString("unset"));
+
+        Action attr, boot;
+        for (const Action &a : actionsFor(ft, "partition:da0s1"))
+            if (a.op == "gpart.attribute")
+                attr = a;
+        for (const Action &a : actionsFor(t, "partition:ada1p2"))
+            if (a.op == "gpart.bootcode")
+                boot = a;
+        QVERIFY(attr.advanced && attr.params[1].def.toString() == "unset");  // offered as the change that makes sense
+        QVERIFY(boot.advanced && boot.params[0].def.toString() == "gptzfsboot");
+        QCOMPARE(boot.params[0].choices, QStringList({"gptzfsboot", "gptboot"}));
+    }
+
+    void impossiblePartitionTablesAreReported()
+    {
+        auto warned = [](const RawInputs &in, const QString &needle) {
+            for (const Warning &w : topologyWarnings(buildTopology(in)))
+                if (w.severity == "critical" && w.text.contains(needle))
+                    return true;
+            return false;
+        };
+        QVERIFY(!warned(inputs(), "overlaps"));
+        QVERIFY(!warned(inputs(), "extends past the end"));
+        RawInputs overlap = inputs();
+        overlap.geomXml.replace("<start>532520</start><end>4726823</end>", "<start>532520</start><end>9000000</end>");  // p2 runs into p3
+        QVERIFY(warned(overlap, "ada0p3 overlaps ada0p2 (sectors 8388608 to 9000000)"));
+        RawInputs beyond = inputs();
+        beyond.geomXml.replace("<start>63</start><end>60125183</end>", "<start>63</start><end>70000000</end>");
+        QVERIFY(warned(beyond, "da0s1 extends past the end of da0 (ends at sector 70000000, device has 60125184)"));
+    }
+
     void growTuneAndRelabel()
     {
         auto plan = [&](const QString &fs, const QString &op, const QJsonObject &params, bool mounted = false) {

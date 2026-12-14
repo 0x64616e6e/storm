@@ -25,6 +25,7 @@ struct StepRecord {
     bool ran = false;
     int exitCode = -1;
     QString out, err, error;
+    QString capture, savedTo;  // stdout saved as a backup file
     QDateTime started, finished;
 };
 
@@ -70,6 +71,7 @@ private:
     void begin(const QString &id);
     void runStep(const QString &id, int index);
     void finish(Job &job, const QString &state, const QString &error = {});
+    QString saveBackup(const Job &job, const StepRecord &step, QString *error) const;
 
     FreshTopology fresh_;
     Validator validate_;

@@ -862,6 +862,9 @@ void MainWindow::renderPlan()
     list("Changes", p.changes, nullptr);
     list(QStringLiteral("Affected objects (%1)").arg(p.affected.size()), p.affected, nullptr);
     list("Warnings", p.warnings, kAmber);
+    for (const Step &s : p.steps)
+        if (!s.cancelSafe)
+            h += QStringLiteral("<p><b>Once \"%1\" has started it cannot be cancelled.</b></p>").arg(esc(s.description));
     if (showCommands_->isChecked() && !p.steps.isEmpty()) {
         h += "<p><b>Commands, run by stormd in this order (argument vectors, no shell)</b></p><ol>";
         for (const Step &s : p.steps)
@@ -898,7 +901,7 @@ void MainWindow::showJobs()
             for (const QJsonValue &a : s["argv"].toArray())
                 argv << a.toString();
             auto *step = new QTreeWidgetItem(row, {quoteArgv(argv), s["ran"].toBool() ? QStringLiteral("exit %1").arg(s["exitCode"].toInt()) : "not run",
-                                                   "", when(s["started"]), when(s["finished"]), s["error"].toString()});
+                                                   "", when(s["started"]), when(s["finished"]), !s["error"].toString().isEmpty() ? s["error"].toString() : s["savedTo"].toString().isEmpty() ? QString() : "saved to " + s["savedTo"].toString()});
             for (const char *stream : {"stdout", "stderr"})
                 for (const QString &l : s[stream].toString().split('\n', Qt::SkipEmptyParts))
                     new QTreeWidgetItem(step, {QStringLiteral("%1: %2").arg(stream, l)});

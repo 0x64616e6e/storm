@@ -24,7 +24,7 @@ QJsonObject Plan::toJson() const
     for (const Fact &f : facts)
         fs.append(QJsonArray{f.label, f.value});
     for (const Step &s : steps)
-        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}});
+        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}, {"capture", s.capture}});
     QJsonObject fp;
     for (auto i = fingerprints.begin(); i != fingerprints.end(); ++i)
         fp[i.key()] = i.value();
@@ -53,7 +53,7 @@ Plan Plan::fromJson(const QJsonObject &o)
     p.warnings = toList(o["warnings"]);
     p.blockers = toList(o["blockers"]);
     for (const QJsonValue &s : o["steps"].toArray())
-        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true)});
+        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true), s["capture"].toString()});
     p.confirmPrompt = o["confirmPrompt"].toString();
     p.confirmToken = o["confirmToken"].toString();
     const QJsonObject fp = o["fingerprints"].toObject();
@@ -175,6 +175,8 @@ void describeBacking(const Topology &t, const QString &id, Plan &p)
 
 // ---- Actions ---------------------------------------------------------------
 
+static QString tableObstacle(const Topology &t, const Node &n);
+
 QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
 {
     QVector<Action> out;
@@ -198,6 +200,10 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         }
         for (const QString &m : mounted)
             unmountAction(m);
+        if (n->attrs.value("table").isObject()) {
+            const QString why = tableObstacle(t, *n);
+            out.push_back({"gpart.destroy", nodeId, "Destroy partition table", why.isEmpty(), why, {}});
+        }
     } else if (n->kind == "dataset") {
         if (n->str("mounted") == "yes") {
             for (const QString &m : mountsOf(t, nodeId))
@@ -334,6 +340,119 @@ static void planSnapshot(const Topology &t, const Node &n, const QJsonObject &pa
     p.steps.push_back({"Create the snapshot atomically", argv, true});
 }
 
+// Why the contents of a provider cannot be destroyed right now: everything
+// built on it that is live. Empty when nothing is using it.
+static QStringList inUseReasons(const Topology &t, const Node &n)
+{
+    QStringList why;
+    QStringList stack = t.allAbove(n.id);
+    QStringList pools;
+    for (const QString &id : stack) {
+        const Node *a = t.node(id);
+        if (a->kind == "mount" && a->str("fstype") != "zfs" && !t.below(id).isEmpty() && t.node(t.below(id).first())->kind != "mount")
+            why << QStringLiteral("Unmount %1 first (mounted from %2).").arg(a->name, a->str("source"));
+        else if (a->kind == "swap")
+            why << QStringLiteral("Turn off swap on %1 first.").arg(a->name);
+        else if (a->kind == "pool")
+            pools << a->name;
+        else if (a->kind == "geom")
+            why << QStringLiteral("%1 is part of %2 (GEOM %3); remove it from there first.").arg(n.name, a->name, a->str("class"));
+    }
+    // ZFS mounts and nested mounts are consequences of the pool or parent mount; report pools once.
+    for (const QString &p : pools)
+        why << QStringLiteral("%1 holds part of the imported ZFS pool '%2'; export the pool or remove the device from it first.").arg(n.name, p);
+    // Anything else that has the device open, which the topology cannot name.
+    stack.prepend(n.id);
+    if (why.isEmpty()) {
+        static const QRegularExpression mode(QStringLiteral("^r(\\d+)w(\\d+)e(\\d+)$"));
+        for (const QString &id : stack) {
+            const auto m = mode.match(t.node(id)->str("mode"));
+            if (m.hasMatch() && (m.captured(2).toInt() > 0 || m.captured(3).toInt() > 0)) {
+                why << QStringLiteral("%1 is open for writing by something STORM cannot identify.").arg(t.node(id)->name);
+                break;
+            }
+        }
+    }
+    return why;
+}
+
+// Common to every operation that destroys what is on a provider: marks the
+// plan destructive, states what is there now, blocks while anything is using
+// it, and requires the device's serial suffix to be typed.
+static void guardDestructive(const Topology &t, const Node &n, Plan &p)
+{
+    p.danger = Danger::Destructive;
+    describeBacking(t, n.id, p);
+    QStringList data;
+    QStringList all = t.allAbove(n.id);
+    all.prepend(n.id);
+    for (const QString &id : all) {
+        const Node *a = t.node(id);
+        if (a->kind != "partition" && a->kind != "disk" && a->kind != "geom")
+            continue;
+        const QString c = a->str("content");
+        if (c.isEmpty() && a->attrs.contains("table"))
+            continue;
+        QString d = QStringLiteral("%1: %2").arg(a->name, c.isEmpty() ? QStringLiteral("unknown content") : c);
+        if (a->kind == "partition")
+            d += QStringLiteral(", %1").arg(humanSize(a->num("size")));
+        if (!a->str("label").isEmpty())
+            d += QStringLiteral(", label \"%1\"").arg(a->str("label"));
+        data << d;
+    }
+    p.facts.push_back({"Current data", data.isEmpty() ? QStringLiteral("Nothing recognised — not necessarily empty") : data.join("; ")});
+    const QStringList busy = inUseReasons(t, n);
+    p.facts.push_back({"In use", busy.isEmpty() ? QStringLiteral("No") : QStringLiteral("Yes")});
+    p.blockers << busy;
+    for (const QString &id : all) {
+        const QString type = t.node(id)->str("type");
+        if (type == "efi" || type == "freebsd-boot" || type == "bios-boot")
+            p.warnings << QStringLiteral("%1 is a boot partition (%2). If this machine boots from this device it will no longer start.")
+                              .arg(t.node(id)->name, type);
+    }
+
+    const QStringList disks = rootDisks(t, n.id);
+    const QString serial = disks.size() == 1 ? t.node(disks.first())->str("ident") : QString();
+    static const QRegularExpression plain(QStringLiteral("^[A-Za-z0-9_-]{4}$"));
+    if (plain.match(serial.right(4)).hasMatch()) {
+        p.confirmToken = serial.right(4);
+        p.confirmPrompt = QStringLiteral("Type the last 4 characters of the serial number of %1 to confirm:").arg(t.node(disks.first())->name);
+    } else {
+        p.confirmToken = n.name;
+        p.confirmPrompt = QStringLiteral("This device reports no usable serial number. Type its name (%1) to confirm:").arg(n.name);
+    }
+}
+
+static QString tableObstacle(const Topology &t, const Node &n)
+{
+    if (!n.attrs.value("table").isObject())
+        return "There is no partition table on this device.";
+    return inUseReasons(t, n).value(0);
+}
+
+static void planDestroyTable(const Topology &t, const Node &n, Plan &p)
+{
+    p.title = QStringLiteral("Destroy the partition table on %1").arg(n.name);
+    if (!n.attrs.value("table").isObject()) {
+        p.blockers << "There is no partition table on this device.";
+        return;
+    }
+    guardDestructive(t, n, p);
+    for (const QString &a : t.above(n.id))
+        if (t.node(a)->kind == "partition")
+            p.affected << t.node(a)->name;
+    p.facts.push_back({"Partition table", QStringLiteral("%1, %2 partition(s)")
+                           .arg(n.attrs.value("table").toObject().value("scheme").toString()).arg(p.affected.size())});
+    if (!p.blockers.isEmpty())
+        return;
+    p.changes << QStringLiteral("Remove the partition table and all %1 partition entries from %2").arg(p.affected.size()).arg(n.name);
+    p.changes << "The data inside the partitions is not overwritten, but becomes unreachable";
+    p.changes << "A copy of the current table is saved by stormd first; if that fails, nothing is changed";
+    p.warnings << "Getting the partitions back afterwards means restoring the saved table by hand with gpart restore.";
+    p.steps.push_back({"Save the current partition table", {"gpart", "backup", n.name}, true, "gpart-backup-" + n.name});
+    p.steps.push_back({"Destroy the partition table", {"gpart", "destroy", "-F", n.name}, false, {}});
+}
+
 static void planScrub(const Node &n, Plan &p)
 {
     p.title = QStringLiteral("Scrub pool %1").arg(n.name);
@@ -370,6 +489,7 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "unmount") planUnmount(t, *n, p);
     else if (op == "zfs.snapshot") planSnapshot(t, *n, params, p);
     else if (op == "zpool.scrub") planScrub(*n, p);
+    else if (op == "gpart.destroy") planDestroyTable(t, *n, p);
     else {
         p.title = op;
         p.blockers << QStringLiteral("Unknown operation '%1'.").arg(op);
@@ -397,6 +517,8 @@ QString validatePlan(const Plan &reviewed, const Topology &fresh, const PlanCont
             return QStringLiteral("%1 changed after the plan was reviewed. Review a new plan.").arg(i.key());
     if (now.fingerprints.size() != reviewed.fingerprints.size())
         return "The storage stack under the target changed after the plan was reviewed.";
+    if (now.confirmToken != reviewed.confirmToken)
+        return "The device identity changed after the plan was reviewed.";
     if (now.affected != reviewed.affected)
         return "The set of affected objects changed after the plan was reviewed.";
     if (now.steps.size() != reviewed.steps.size())

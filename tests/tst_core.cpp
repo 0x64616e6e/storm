@@ -1088,7 +1088,7 @@ private slots:
         };
         // Looking for new devices belongs to the system, not to one disk: it is offered on the overview.
         const QVector<Action> global = actionsFor(t, "overview:");
-        QCOMPARE(global.size(), 2);  // rescan, and creating a pool
+        QVERIFY(global.size() >= 2);  // rescan first, then the things that are created from several devices
         QCOMPARE(global[0].op, QString("cam.rescan"));
         QCOMPARE(argv(t, global[0].op, global[0].target), QStringList({"camcontrol", "rescan", "all"}));
 
@@ -1665,6 +1665,193 @@ private slots:
         QCOMPARE(ops(open, "disk:ada4"), QStringList{"geli.kill(advanced)"});
         QCOMPARE(ops(open, "geom:ada4.eli"), QStringList{"geli.detach"});
         QVERIFY(ops(t, "disk:ada0").isEmpty());
+    }
+
+    void encryptedDatasets()
+    {
+        RawInputs in = inputs();
+        auto row = [](const QString &name, const QString &mp, const QString &mounted, const QString &key, const QString &root) {
+            return QStringList{name, "filesystem", "100", "900", "50", mp, mounted, "-", "lz4", "1.00", "aes-256-gcm", "on", "off", "g" + name,
+                               "100", "0", key, root}.join('\t') + '\n';
+        };
+        in.zfsList += row("tank/secret", "/tank/secret", "yes", "available", "tank/secret")
+                    + row("tank/secret/inner", "/tank/secret/inner", "yes", "available", "tank/secret")
+                    + row("tank/vault", "/tank/vault", "no", "unavailable", "tank/vault");
+        in.mounts.push_back({"tank/secret", "/tank/secret", "zfs", {"rw"}, 1, 1, 0});
+        in.mounts.push_back({"tank/secret/inner", "/tank/secret/inner", "zfs", {"rw"}, 1, 1, 0});
+        const Topology t = buildTopology(in);
+        PlanContext c = ctx();
+        QStringList busy;
+        c.holders = [&](const QString &mp) { return mp == "/tank/secret/inner" ? busy : QStringList(); };
+        auto why = [&](const QString &op, const QString &ds, const QJsonObject &params = {}) {
+            const Plan p = makePlan(t, op, "dataset:" + ds, params, c);
+            return p.steps.isEmpty() ? p.blockers.join(' ') : QString("<executable>");
+        };
+
+        // Creating with its own passphrase: asked twice at execution, given to zfs on stdin.
+        Plan p = makePlan(t, "zfs.create", "dataset:tank/home", {{"name", "private"}, {"encrypt", true}}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "create", "-o", "encryption=on", "-o", "keyformat=passphrase", "-o", "keylocation=prompt", "tank/home/private"}));
+        QCOMPARE(p.steps[0].stdinSecret, QString("passphrase"));
+        QVERIFY(p.secrets.size() == 1 && p.secrets[0].confirm);
+        // Inside an encrypted dataset the key is shared: no second passphrase, whatever was ticked.
+        p = makePlan(t, "zfs.create", "dataset:tank/secret", {{"name", "more"}, {"encrypt", true}}, c);
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "create", "tank/secret/more"}));
+        QVERIFY(p.secrets.isEmpty() && !p.changes.filter("same key as tank/secret").isEmpty());
+        QVERIFY(makePlan(t, "zfs.create", "dataset:tank/home", {{"name", "plain"}}, c).secrets.isEmpty());
+
+        // Unlock: load the key, then mount.
+        p = makePlan(t, "zfs.loadkey", "dataset:tank/vault", {}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "load-key", "tank/vault"}));
+        QCOMPARE(p.steps[0].stdinSecret, QString("passphrase"));
+        QCOMPARE(p.steps[1].argv, QStringList({"zfs", "mount", "tank/vault"}));
+        QVERIFY(!p.secrets[0].confirm);
+        QCOMPARE(makePlan(t, "zfs.loadkey", "dataset:tank/vault", {{"mount", false}}, c).steps.size(), 1);
+        QVERIFY(why("zfs.loadkey", "tank/secret").contains("already unlocked"));
+        // A locked dataset cannot be mounted the ordinary way.
+        QVERIFY(why("mount", "tank/vault").contains("encrypted and locked"));
+
+        // Lock: everything sharing the key is unmounted first, deepest first, and must be idle.
+        p = makePlan(t, "zfs.unloadkey", "dataset:tank/secret", {}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QStringList commands;
+        for (const Step &s : p.steps)
+            commands << s.argv.join(' ');
+        QCOMPARE(commands, QStringList({"zfs unmount tank/secret/inner", "zfs unmount tank/secret", "zfs unload-key tank/secret"}));
+        busy << "vim (process 7, user alice): 1 open file";
+        QVERIFY(why("zfs.unloadkey", "tank/secret").contains("/tank/secret/inner: vim"));
+        busy.clear();
+        QVERIFY(why("zfs.unloadkey", "tank/vault").contains("already locked"));
+
+        // Changing the passphrase needs the dataset unlocked, and acts on the dataset that owns the key.
+        p = makePlan(t, "zfs.changekey", "dataset:tank/secret", {}, c);
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "change-key", "-o", "keyformat=passphrase", "-o", "keylocation=prompt", "tank/secret"}));
+        QVERIFY(p.secrets[0].confirm && p.steps[0].stdinSecret == "passphrase");
+        QVERIFY(why("zfs.changekey", "tank/vault").contains("has to be unlocked"));
+        QVERIFY(why("zfs.changekey", "tank/secret/inner").contains("uses the key of tank/secret"));
+        QVERIFY(why("zfs.loadkey", "tank/home").contains("Not an encrypted"));
+
+        auto ops = [&](const QString &ds) {
+            QStringList l;
+            for (const Action &a : actionsFor(t, "dataset:" + ds))
+                if (a.op.endsWith("key"))
+                    l << a.op + (a.enabled ? "" : "!");
+            return l;
+        };
+        QCOMPARE(ops("tank/secret"), QStringList({"zfs.unloadkey", "zfs.changekey"}));
+        QCOMPARE(ops("tank/vault"), QStringList{"zfs.loadkey"});
+        QVERIFY(ops("tank/secret/inner").isEmpty() && ops("tank/home").isEmpty());
+    }
+
+    void geomArrays()
+    {
+        // The fixture's gmirror gm0 (ada2 + ada3) carries pool "scratch". Variants: without the pool on it,
+        // with ada3 still being rebuilt, and as a stripe instead of a mirror.
+        auto with = [](bool idle, bool rebuilding, bool stripe) {
+            RawInputs in = inputs();
+            if (idle) {
+                in.zpoolList = in.zpoolList.section('\n', 0, 0) + '\n';
+                QStringList rows = in.zfsList.split('\n');
+                rows.removeIf([](const QString &r) { return r.startsWith("scratch\t"); });
+                in.zfsList = rows.join('\n');
+                in.mounts.removeIf([](const RawMount &m) { return m.path == "/scratch"; });
+            }
+            if (rebuilding) {
+                in.geomXml.replace("<config><State>COMPLETE</State></config>", "<config><State>DEGRADED</State></config>");
+                in.geomXml.replace("<provider ref=\"p_ada2\"/><mode>r1w1e1</mode></consumer>",
+                                   "<provider ref=\"p_ada2\"/><mode>r1w1e1</mode><config><State>ACTIVE</State></config></consumer>");
+                in.geomXml.replace("<provider ref=\"p_ada3\"/><mode>r1w1e1</mode></consumer>",
+                                   "<provider ref=\"p_ada3\"/><mode>r1w1e1</mode><config><State>SYNCHRONIZING</State><Synchronized>42%</Synchronized></config></consumer>");
+            }
+            if (stripe) {
+                in.geomXml.replace("<name>MIRROR</name>", "<name>STRIPE</name>");
+                in.geomXml.replace("mirror/gm0", "stripe/gm0");
+            }
+            return buildTopology(in);
+        };
+        auto commands = [](const Topology &topo, const QString &op, const QString &node, const QJsonObject &params = {}) {
+            const Plan p = makePlan(topo, op, node, params, PlanContext());
+            QStringList all;
+            for (const Step &s : p.steps)
+                all << s.argv.join(' ');
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : all;
+        };
+        const Topology t = with(false, false, false);
+
+        // State and rebuild progress come from the kernel's description of each member.
+        const Topology syncing = with(true, true, false);
+        QCOMPARE(syncing.node("geom:mirror/gm0")->attrs["components"].toArray().size(), 2);
+        QStringList notes;
+        for (const Warning &w : topologyWarnings(syncing))
+            if (w.nodeId == "geom:mirror/gm0")
+                notes << w.severity + ": " + w.text;
+        QVERIFY2(notes.filter("critical: mirror/gm0 is degraded").size() == 1 && notes.filter("info: mirror/gm0: ada3 is being rebuilt, 42% done").size() == 1,
+                 qPrintable(notes.join(" | ")));
+
+        // Create: the module is loaded and made permanent as visible steps, then the array is labelled.
+        const QJsonArray two{"ada4 — x", "da0s1 — x"};
+        Plan p = makePlan(t, "graid.create", "meta:discovery", {{"kind", "mirror"}, {"name", "gm1"}, {"devices", two}}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("gm1"));
+        QCOMPARE(commands(t, "graid.create", "meta:discovery", {{"kind", "mirror"}, {"name", "gm1"}, {"devices", two}}),
+                 QStringList({"kldload -n geom_mirror", "sysrc -f /boot/loader.conf geom_mirror_load=YES", "gmirror label gm1 ada4 da0s1"}));
+        QVERIFY(!p.warnings.filter("differ in size").isEmpty());
+        QVERIFY(p.fingerprints.contains("disk:da0") && p.locks.contains("disk:ada4"));
+        p = makePlan(t, "graid.create", "meta:discovery", {{"kind", "stripe"}, {"name", "fast"}, {"devices", two}, {"persist", false}}, PlanContext());
+        QCOMPARE(p.steps.size(), 2);
+        QCOMPARE(p.steps[1].argv, QStringList({"gstripe", "label", "fast", "ada4", "da0s1"}));
+        QVERIFY(!p.warnings.filter("no redundancy").isEmpty() && !p.warnings.filter("does not appear after a restart").isEmpty());
+        QCOMPARE(commands(t, "graid.create", "meta:discovery", {{"kind", "concat"}, {"name", "big"}, {"devices", two}}).last(), QString("gconcat label big ada4 da0s1"));
+        auto createWhy = [&](const QJsonObject &params) { return commands(t, "graid.create", "meta:discovery", params)[0]; };
+        QVERIFY(createWhy({{"kind", "mirror"}, {"name", "gm0"}, {"devices", two}}).contains("/dev/mirror/gm0 already exists"));
+        QVERIFY(createWhy({{"kind", "mirror"}, {"name", "gm1"}, {"devices", QJsonArray{"ada4 — x"}}}).contains("at least 2 devices; 1 selected"));
+        QVERIFY(createWhy({{"kind", "raid5"}, {"name", "gm1"}, {"devices", two}}).contains("Choose mirror, stripe or concat"));
+        QVERIFY(createWhy({{"kind", "mirror"}, {"name", "bad name"}, {"devices", two}}).contains("at most 15 characters"));
+        QVERIFY(createWhy({{"kind", "mirror"}, {"name", "gm1"}, {"devices", QJsonArray{"ada4 — x", "ada0p3 — x"}}}).contains("ZFS pool 'tank'"));
+        QVERIFY(createWhy({{"kind", "mirror"}, {"name", "gm1"}, {"devices", QJsonArray{"ada4 — x", "ada0 — x"}}}).contains("not a device an array can be built on"));
+
+        // Destroy: refused while in use; a mirror cleans up after itself, stripe and concat need two steps.
+        QVERIFY(commands(t, "graid.destroy", "geom:mirror/gm0")[0].contains("ZFS pool 'scratch'"));
+        const Topology idle = with(true, false, false);
+        p = makePlan(idle, "graid.destroy", "geom:mirror/gm0", {}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"gmirror", "destroy", "gm0"}));
+        QCOMPARE(p.confirmToken, QString("gm0"));
+        QCOMPARE(p.affected, QStringList({"ada2", "ada3"}));
+        const Topology striped = with(true, false, true);
+        QCOMPARE(commands(striped, "graid.destroy", "geom:stripe/gm0"), QStringList({"gstripe stop gm0", "gstripe clear ada2 ada3"}));
+        QVERIFY(commands(striped, "gmirror.remove", "geom:stripe/gm0", {{"member", "ada3"}})[0].contains("cannot be added, removed or rebuilt"));
+
+        // Members of a mirror. Adding is allowed while the mirror is in use.
+        p = makePlan(t, "gmirror.insert", "geom:mirror/gm0", {{"device", "ada4 — x"}}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"gmirror", "insert", "gm0", "ada4"}));
+        QCOMPARE(p.confirmToken, QString("ada4"));  // the new device's serial suffix
+        QVERIFY(commands(t, "gmirror.insert", "geom:mirror/gm0", {{"device", "da0s1 — x"}})[0].contains("smaller than the mirror"));
+        QCOMPARE(commands(t, "gmirror.remove", "geom:mirror/gm0", {{"member", "ada3"}}), QStringList{"gmirror remove gm0 ada3"});
+        QVERIFY(!makePlan(t, "gmirror.remove", "geom:mirror/gm0", {{"member", "ada3"}}, PlanContext()).warnings.filter("without redundancy").isEmpty());
+        QVERIFY(commands(t, "gmirror.remove", "geom:mirror/gm0", {{"member", "ada9"}})[0].contains("Choose one of the mirror's members: ada2, ada3"));
+        // While ada3 is still being rebuilt, ada2 is the only good copy: it can be neither removed nor rebuilt.
+        QVERIFY(commands(syncing, "gmirror.remove", "geom:mirror/gm0", {{"member", "ada2"}})[0].contains("only up-to-date member"));
+        QVERIFY(commands(syncing, "gmirror.rebuild", "geom:mirror/gm0", {{"member", "ada2"}})[0].contains("only up-to-date member"));
+        QCOMPARE(commands(syncing, "gmirror.remove", "geom:mirror/gm0", {{"member", "ada3"}}), QStringList{"gmirror remove gm0 ada3"});
+        QCOMPARE(commands(syncing, "gmirror.rebuild", "geom:mirror/gm0", {{"member", "ada3"}}), QStringList{"gmirror rebuild gm0 ada3"});
+        QCOMPARE(commands(syncing, "gmirror.forget", "geom:mirror/gm0"), QStringList{"gmirror forget gm0"});
+
+        auto ops = [](const Topology &topo, const QString &node) {
+            QStringList l;
+            for (const Action &a : actionsFor(topo, node))
+                if (a.op.startsWith("gmirror.") || a.op.startsWith("graid."))
+                    l << a.op + (a.advanced ? "(advanced)" : "") + (a.enabled ? "" : "!");
+            return l;
+        };
+        QCOMPARE(ops(t, "geom:mirror/gm0"), QStringList({"gmirror.insert", "gmirror.remove", "gmirror.rebuild", "gmirror.forget!", "graid.destroy(advanced)!"}));
+        QCOMPARE(ops(syncing, "geom:mirror/gm0"), QStringList({"gmirror.insert", "gmirror.remove", "gmirror.rebuild", "gmirror.forget", "graid.destroy(advanced)"}));
+        QCOMPARE(ops(striped, "geom:stripe/gm0"), QStringList{"graid.destroy(advanced)"});
+        QCOMPARE(ops(t, "overview:"), QStringList{"graid.create(advanced)"});
+        QVERIFY(ops(t, "disk:ada4").isEmpty());
     }
 
     void datasetProperties()

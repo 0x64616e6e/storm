@@ -146,6 +146,19 @@ void planDatasetCreate(const Topology &t, const Node &parent, const QString &op,
         argv << "-o" << "mountpoint=" + mountpoint;
     if (quota > 0)
         argv << "-o" << QStringLiteral("quota=%1").arg(quota);
+    // Encryption: a dataset inside an encrypted one shares its key; otherwise it can get its own passphrase.
+    const QString inherited = parent.str("encryption");
+    const bool parentEncrypted = !inherited.isEmpty() && inherited != "off" && inherited != "-";
+    const bool ownKey = params.value("encrypt").toBool() && !parentEncrypted;
+    if (ownKey) {
+        argv << "-o" << "encryption=on" << "-o" << "keyformat=passphrase" << "-o" << "keylocation=prompt";
+        p.secrets.push_back({"passphrase", QStringLiteral("New passphrase for %1 (at least 8 characters)").arg(full), true});
+        p.changes << "Encrypt it with its own passphrase, which STORM does not store";
+        p.warnings << "Without the passphrase the data cannot be recovered by anyone. After a restart the dataset stays locked "
+                      "and unmounted until the passphrase is given again.";
+    } else if (parentEncrypted) {
+        p.changes << QStringLiteral("It is encrypted with the same key as %1").arg(parent.str("encryptionroot").isEmpty() ? parent.name : parent.str("encryptionroot"));
+    }
     argv << full;
     const QString parentMount = parent.str("mountpoint");
     const QString where = !mountpoint.isEmpty() ? mountpoint
@@ -157,7 +170,7 @@ void planDatasetCreate(const Topology &t, const Node &parent, const QString &op,
         p.changes << QStringLiteral("Limit it, with everything below it, to %1").arg(humanSize(quota));
     if (compression == "inherit")
         p.changes << QStringLiteral("Other settings follow %1 (compression: %2)").arg(parent.name, parent.str("compression"));
-    p.steps.push_back({"Create the filesystem", argv, true});
+    p.steps.push_back({"Create the filesystem", argv, true, {}, {}, {}, {}, ownKey ? QStringLiteral("passphrase") : QString()});
 }
 
 void planDatasetRename(const Topology &t, const Node &n, const QJsonObject &params, const PlanContext &ctx, Plan &p)
@@ -255,8 +268,92 @@ void planDatasetDestroy(const Topology &t, const Node &n, const PlanContext &ctx
     p.steps.push_back({"Destroy the dataset", argv, false});
 }
 
+// Unlocking, locking and re-keying an encrypted dataset. These act on the
+// encryption root: the dataset that owns the key the ones below it share.
+void planDatasetKey(const Topology &t, const Node &n, const QString &op, const QJsonObject &params, const PlanContext &ctx, Plan &p)
+{
+    p.title = QStringLiteral("Encryption key of %1").arg(n.name);
+    p.danger = Danger::Caution;
+    const QString encryption = n.str("encryption"), status = n.str("keystatus");
+    if (n.kind != "dataset" || encryption.isEmpty() || encryption == "off" || encryption == "-") {
+        p.blockers << "Not an encrypted ZFS dataset.";
+        return;
+    }
+    if (!n.str("encryptionroot").isEmpty() && n.str("encryptionroot") != n.name) {
+        p.blockers << QStringLiteral("%1 uses the key of %2. Unlock, lock or re-key that dataset.").arg(n.name, n.str("encryptionroot"));
+        return;
+    }
+    p.locks << "pool:" + poolOf(n);
+    describeDataset(t, n, p);
+    p.facts.push_back({"Key", status == "available" ? QStringLiteral("loaded (unlocked)") : status == "unavailable" ? QStringLiteral("not loaded (locked)") : QStringLiteral("state unknown")});
+
+    if (op == "zfs.loadkey") {
+        p.title = QStringLiteral("Unlock %1").arg(n.name);
+        if (status == "available")
+            p.blockers << QStringLiteral("%1 is already unlocked.").arg(n.name);
+        if (!p.blockers.isEmpty())
+            return;
+        p.secrets.push_back({"passphrase", QStringLiteral("Passphrase for %1").arg(n.name), false});
+        p.changes << QStringLiteral("Load the key of %1, which unlocks it and every dataset below that shares the key").arg(n.name);
+        p.steps.push_back({"Load the key", {"zfs", "load-key", n.name}, true, {}, {}, {}, {}, "passphrase"});
+        const QString mp = n.str("mountpoint");
+        if (params.value("mount").toBool(true) && n.str("type") == "filesystem" && n.str("canmount") != "off" && mp.startsWith('/')) {
+            p.changes << QStringLiteral("Mount it at %1").arg(mp);
+            p.steps.push_back({"Mount the dataset", {"zfs", "mount", n.name}, true});
+        }
+        p.warnings << "A wrong passphrase makes the job fail; nothing is changed and you can try again.";
+    } else if (op == "zfs.unloadkey") {
+        p.title = QStringLiteral("Lock %1").arg(n.name);
+        if (status == "unavailable")
+            p.blockers << QStringLiteral("%1 is already locked.").arg(n.name);
+        p.blockers << datasetBusyReasons(t, n, &ctx);
+        if (!p.blockers.isEmpty())
+            return;
+        // Everything sharing the key has to be unmounted first, deepest first.
+        QStringList mounted;
+        for (const QString &d : descendants(t, n.id))
+            if (t.node(d)->str("mounted") == "yes")
+                mounted.prepend(t.node(d)->name);
+        for (const QString &name : mounted) {
+            p.affected << name;
+            p.steps.push_back({"Unmount " + name, {"zfs", "unmount", name}, true});
+        }
+        p.changes << (mounted.isEmpty() ? QStringLiteral("Forget the key of %1").arg(n.name)
+                                        : QStringLiteral("Unmount the %1 filesystem(s) listed below, then forget the key of %2").arg(mounted.size()).arg(n.name));
+        p.changes << "The data becomes unreadable until the passphrase is given again; nothing is deleted";
+        p.steps.push_back({"Unload the key", {"zfs", "unload-key", n.name}, true});
+    } else if (op == "zfs.changekey") {
+        p.title = QStringLiteral("Change the passphrase of %1").arg(n.name);
+        if (status != "available")
+            p.blockers << QStringLiteral("%1 has to be unlocked before its passphrase can be changed.").arg(n.name);
+        if (!p.blockers.isEmpty())
+            return;
+        p.secrets.push_back({"passphrase", QStringLiteral("New passphrase for %1 (at least 8 characters)").arg(n.name), true});
+        p.changes << QStringLiteral("Replace the passphrase that protects %1; the old one stops working").arg(n.name);
+        p.changes << "The data itself is not re-encrypted, so this is quick";
+        p.warnings << "Snapshots and copies sent elsewhere earlier still open with the old passphrase.";
+        p.steps.push_back({"Change the passphrase", {"zfs", "change-key", "-o", "keyformat=passphrase", "-o", "keylocation=prompt", n.name},
+                           false, {}, {}, {}, {}, "passphrase"});
+    } else {
+        p.blockers << QStringLiteral("Unknown operation '%1'.").arg(op);
+    }
+}
+
 void datasetActions(const Topology &t, const Node &n, QVector<Action> &out)
 {
+    // An encryption root can be unlocked, locked and given a new passphrase.
+    const QString encryption = n.str("encryption");
+    if (n.kind == "dataset" && !encryption.isEmpty() && encryption != "off" && encryption != "-"
+        && (n.str("encryptionroot").isEmpty() || n.str("encryptionroot") == n.name)) {
+        if (n.str("keystatus") != "available")
+            out.push_back({"zfs.loadkey", n.id, "Unlock with passphrase", true, {}, {{"mount", "Mount it afterwards", "bool", true}}});
+        if (n.str("keystatus") != "unavailable") {
+            const QString busy = datasetBusyReasons(t, n, nullptr).value(0);
+            out.push_back({"zfs.unloadkey", n.id, "Lock (unload key)", busy.isEmpty(), busy, {}});
+            out.push_back({"zfs.changekey", n.id, "Change passphrase", n.str("keystatus") == "available",
+                           n.str("keystatus") == "available" ? QString() : QStringLiteral("Unlock it first."), {}});
+        }
+    }
     if (n.kind != "dataset")
         return;
     if (n.str("type") == "filesystem") {
@@ -264,7 +361,8 @@ void datasetActions(const Topology &t, const Node &n, QVector<Action> &out)
                        {{"name", QStringLiteral("Name (inside %1)").arg(n.name), "string", ""},
                         {"compression", "Compression", "choice", "inherit", {"inherit", "on", "off", "lz4", "zstd", "gzip", "zle"}},
                         {"mountpoint", "Mount point (empty = follow the parent)", "string", ""},
-                        {"quota", "Quota (e.g. 50G; empty = none)", "string", ""}}});
+                        {"quota", "Quota (e.g. 50G; empty = none)", "string", ""},
+                        {"encrypt", "Encrypt with its own passphrase", "bool", false}}});
         out.push_back({"zfs.create.volume", n.id, "Create volume inside", true, {},
                        {{"name", QStringLiteral("Name (inside %1)").arg(n.name), "string", ""},
                         {"size", "Size (e.g. 20G)", "string", ""},

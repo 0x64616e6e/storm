@@ -48,6 +48,8 @@ QJsonArray detectCapabilities()
         {"health.nvme", "NVMe health log", {"nvmecontrol"}, nullptr, "Part of the FreeBSD base system", ""},
         {"geom.eli", "GELI encryption", {"geli"}, "geom_eli", "Part of the FreeBSD base system", ""},
         {"geom.mirror", "GEOM mirror", {"gmirror"}, "geom_mirror", "Part of the FreeBSD base system", ""},
+        {"geom.stripe", "GEOM stripe", {"gstripe"}, "geom_stripe", "Part of the FreeBSD base system", ""},
+        {"geom.concat", "GEOM concat", {"gconcat"}, "geom_concat", "Part of the FreeBSD base system", ""},
         {"boot.bios", "BIOS boot code", {"/boot/pmbr", "/boot/gptboot", "/boot/gptzfsboot", "/boot/mbr", "/boot/boot0"}, nullptr,
          "Part of the FreeBSD base system", "For machines that start through BIOS; UEFI systems use a loader file on the EFI partition instead."},
     };

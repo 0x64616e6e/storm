@@ -129,7 +129,7 @@ RawInputs Collector::collect()
         const RunResult status = runCommand({"zpool", "status", "-j", "-p"});
         const RunResult sets = runCommand({"zfs", "list", "-Hp", "-t", "all", "-o",
             "name,type,used,avail,refer,mountpoint,mounted,origin,compression,compressratio,"
-            "encryption,canmount,readonly,guid,creation,userrefs"}, 60000);
+            "encryption,canmount,readonly,guid,creation,userrefs,keystatus,encryptionroot"}, 60000);
         in.zpoolList = QString::fromUtf8(list.out);
         in.zpoolStatusJson = status.out;
         in.zfsList = QString::fromUtf8(sets.out);

@@ -45,6 +45,29 @@ bool Journal::write(QJsonObject record, QString *error)
     return true;
 }
 
+QJsonArray Journal::history(int limit) const
+{
+    QJsonArray out;
+    QFile f(path_);
+    if (!f.open(QIODevice::ReadOnly))
+        return out;
+    // Only the tail matters; a journal can grow large.
+    const qint64 window = 8 * 1024 * 1024;
+    if (f.size() > window) {
+        f.seek(f.size() - window);
+        f.readLine();  // skip the partial first line
+    }
+    QVector<QJsonObject> finished;
+    while (!f.atEnd()) {
+        const QJsonObject rec = QJsonDocument::fromJson(f.readLine()).object();
+        if (rec.value("event").toString() == "job.finished")
+            finished << rec;
+    }
+    for (int i = qMax(0, finished.size() - limit); i < finished.size(); ++i)
+        out.append(finished[i]);
+    return out;
+}
+
 QJsonObject Job::toJson() const
 {
     QJsonArray ss;

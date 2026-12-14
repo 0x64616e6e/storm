@@ -197,6 +197,12 @@ QJsonObject Service::handle(Client &c, const QString &method, const QJsonObject 
         plans_.insert(p.id, p);
         return {{"plan", p.toJson()}};
     }
+    if (method == "audit.list") {
+        // The journal records every command and its output; it is for administrators.
+        if (!c.canMutate)
+            return fail("forbidden", QStringLiteral("user %1 is not authorised to read the audit journal").arg(c.user));
+        return {{"records", jobs_->history(qBound(1, params.value("limit").toInt(200), 1000))}};
+    }
     if (method == "plan.execute" || method == "jobs.cancel") {
         if (!c.canMutate)
             return fail("forbidden", QStringLiteral("user %1 is not authorised to change storage on this system").arg(c.user));

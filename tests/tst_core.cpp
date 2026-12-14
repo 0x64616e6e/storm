@@ -913,6 +913,65 @@ private slots:
         QVERIFY(makePlan(t, "fs.check", "partition:ada0p1", {}, ctx()).blockers.join(' ').contains("Unmount /boot/efi first"));
     }
 
+    void growTuneAndRelabel()
+    {
+        auto plan = [&](const QString &fs, const QString &op, const QJsonObject &params, bool mounted = false) {
+            RawInputs in = inputs();
+            in.fstyp.insert("ada1p2", fs);
+            if (mounted)
+                in.mounts.push_back({"/dev/ada1p2", "/mnt", fs, {"rw"}, 1, 1, 0});
+            return makePlan(buildTopology(in), op, "partition:ada1p2", params, ctx());
+        };
+        auto argv = [&](const Plan &p) { return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps[0].argv; };
+
+        // Growing UFS works on a mounted filesystem; everything else here needs it unmounted.
+        QCOMPARE(argv(plan("ufs", "ufs.grow", {})), QStringList({"growfs", "-y", "/dev/ada1p2"}));
+        QCOMPARE(argv(plan("ufs", "ufs.grow", {}, true)), QStringList({"growfs", "-y", "/dev/ada1p2"}));
+        QVERIFY(argv(plan("ext2fs", "ufs.grow", {}))[0].contains("no UFS filesystem"));
+
+        QCOMPARE(argv(plan("ufs", "ufs.tune", {{"journal", "enable"}, {"trim", "disable"}})),
+                 QStringList({"tunefs", "-j", "enable", "-t", "disable", "/dev/ada1p2"}));
+        QCOMPARE(argv(plan("ufs", "ufs.tune", {{"softupdates", "disable"}, {"journal", "disable"}})),
+                 QStringList({"tunefs", "-n", "disable", "-j", "disable", "/dev/ada1p2"}));
+        QVERIFY(argv(plan("ufs", "ufs.tune", {}))[0].contains("Nothing would change"));
+        QVERIFY(argv(plan("ufs", "ufs.tune", {{"softupdates", "disable"}}))[0].contains("Journaling depends on soft updates"));
+        QVERIFY(argv(plan("ufs", "ufs.tune", {{"trim", "maybe"}}))[0].contains("Choose leave, enable or disable"));
+        QVERIFY(argv(plan("ufs", "ufs.tune", {{"trim", "enable"}}, true))[0].contains("Unmount /mnt first"));
+
+        // Each filesystem has its own relabelling tool and its own argument order.
+        QCOMPARE(argv(plan("ufs", "fs.label", {{"label", "data"}})), QStringList({"tunefs", "-L", "data", "/dev/ada1p2"}));
+        QCOMPARE(argv(plan("ext2fs", "fs.label", {{"label", "data"}})), QStringList({"e2label", "/dev/ada1p2", "data"}));
+        QCOMPARE(argv(plan("ntfs", "fs.label", {{"label", "data"}})), QStringList({"ntfslabel", "/dev/ada1p2", "data"}));
+        QCOMPARE(argv(plan("exfat", "fs.label", {{"label", "data"}})), QStringList({"exfatlabel", "/dev/ada1p2", "data"}));
+        QVERIFY(argv(plan("msdosfs", "fs.label", {{"label", "DATA"}}))[0].contains("no filesystem on this device whose label"));
+        QVERIFY(argv(plan("ufs", "fs.label", {{"label", "has space"}}))[0].contains("UFS labels here may contain"));
+        QVERIFY(argv(plan("ufs", "fs.label", {{"label", ""}}))[0].contains("BLOCKED"));
+        QVERIFY(argv(plan("ufs", "fs.label", {{"label", "data"}}, true))[0].contains("Unmount /mnt first"));
+
+        // A filesystem that fstab finds by its label cannot be relabelled from under it.
+        RawInputs in = inputs();
+        in.geomXml.replace("msdosfs/STICK", "ufs/STICK");
+        Topology t = buildTopology(in);
+        QCOMPARE(contentOf(t, "partition:da0s1"), QString("ufs"));
+        Action relabel;
+        for (const Action &a : actionsFor(t, "partition:da0s1"))
+            if (a.op == "fs.label")
+                relabel = a;
+        QCOMPARE(relabel.params[0].def.toString(), QString("STICK"));  // offered pre-filled with the current label
+        Plan p = makePlan(t, "fs.label", "partition:da0s1", {{"label", "archive"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QVERIFY(!p.changes.filter("/dev/ufs/STICK no longer exists").isEmpty());
+        QVERIFY(makePlan(t, "fs.label", "partition:da0s1", {{"label", "STICK"}}, ctx()).blockers.join(' ').contains("already the label"));
+        in.fstab += "/dev/ufs/STICK\t/media/stick\tufs\trw\t2\t2\n";
+        t = buildTopology(in);
+        QVERIFY(makePlan(t, "fs.label", "partition:da0s1", {{"label", "archive"}}, ctx()).blockers.join(' ').contains("/etc/fstab refers to this filesystem as /dev/ufs/STICK"));
+
+        QStringList ops;
+        for (const Action &a : actionsFor(buildTopology(inputs()), "partition:da0s1"))  // FAT
+            ops << a.op;
+        QVERIFY(!ops.contains("fs.label") && !ops.contains("ufs.grow") && ops.contains("fs.check"));
+    }
+
     void acceptedExitCodes()
     {
         QTemporaryDir dir;
@@ -1290,6 +1349,15 @@ private slots:
         QVERIFY(f.open(QIODevice::ReadOnly));
         const QList<QByteArray> lines = f.readAll().trimmed().split('\n');
         QCOMPARE(lines.size(), 8);  // submitted + finished for each of the four jobs
+
+        // The history is the finished jobs only, oldest first, limited to the most recent.
+        QCOMPARE(journal.history(100).size(), 4);
+        const QJsonArray recent = journal.history(2);
+        QCOMPARE(recent.size(), 2);
+        QCOMPARE(recent[0].toObject()["state"].toString(), QString("refused"));
+        QCOMPARE(recent[1].toObject()["state"].toString(), QString("failed"));
+        QCOMPARE(recent[1].toObject()["steps"].toArray()[0].toObject()["argv"].toArray()[0].toString(), QString("no-such-storm-tool"));
+        QVERIFY(Journal(dir.filePath("absent.jsonl")).history(10).isEmpty());
         const QJsonObject last = QJsonDocument::fromJson(lines[1]).object();
         QCOMPARE(last["event"].toString(), QString("job.finished"));
         QCOMPARE(last["user"].toString(), QString("alice"));

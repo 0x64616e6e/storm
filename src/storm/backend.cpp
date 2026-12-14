@@ -112,6 +112,8 @@ void RemoteBackend::handle(const QJsonObject &msg)
         emit planReady(Plan::fromJson(r["plan"].toObject()));
     } else if (method == "plan.execute") {
         emit jobSubmitted(r["job"].toString());
+    } else if (method == "audit.list") {
+        emit historyReady(r["records"].toArray());
     } else if (method == "zfs.properties") {
         emit propertiesReady(r["dataset"].toString(), r["properties"].toArray());
     }
@@ -190,4 +192,16 @@ void LocalBackend::requestProperties(const QString &dataset)
         emit failed(err);
     else
         emit propertiesReady(dataset, props);
+}
+
+void RemoteBackend::cancelJob(const QString &jobId)
+{
+    if (!jobId.isEmpty())
+        send("jobs.cancel", {{"job", jobId}});
+}
+
+void RemoteBackend::requestHistory()
+{
+    if (cannotExecuteReason().isEmpty())  // the journal holds commands and their output: administrators only
+        send("audit.list", {{"limit", 300}});
 }

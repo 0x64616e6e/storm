@@ -261,6 +261,7 @@ MainWindow::MainWindow(Backend *backend, QWidget *parent) : QMainWindow(parent),
 
     // Bottom: plan, jobs, warnings
     bottom_ = new QTabWidget;
+    bottom_->setObjectName("panel");
     {
         auto *page = new QWidget;
         auto *l = new QHBoxLayout(page);
@@ -297,12 +298,54 @@ MainWindow::MainWindow(Backend *backend, QWidget *parent) : QMainWindow(parent),
             renderPlan();
         });
     }
-    jobs_ = makeTable({"Job", "State", "User", "Started", "Finished", "Detail"});
-    jobs_->setRootIsDecorated(true);
-    bottom_->addTab(jobs_, "Jobs");
+    {
+        auto *page = new QWidget;
+        auto *l = new QVBoxLayout(page);
+        auto *row = new QHBoxLayout;
+        cancel_ = new QPushButton("Cancel selected job");
+        cancel_->setEnabled(false);
+        row->addWidget(cancel_);
+        row->addWidget(new QLabel("Jobs since stormd started. A step marked as not interruptible finishes before the job stops."), 1);
+        jobs_ = makeTable({"Job", "State", "User", "Started", "Finished", "Detail"});
+        jobs_->setRootIsDecorated(true);
+        l->addLayout(row);
+        l->addWidget(jobs_);
+        bottom_->addTab(page, "Jobs");
+        connect(jobs_, &QTreeWidget::currentItemChanged, this, &MainWindow::updateCancelButton);
+        connect(cancel_, &QPushButton::clicked, this, [this] { b_->cancelJob(cancel_->property("job").toString()); });
+    }
     warnings_ = makeTable({"Severity", "Warning"});
     connect(warnings_, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem *i) { select(i->data(0, IdRole).toString()); });
     bottom_->addTab(warnings_, "Warnings");
+    {
+        // Everything stormd has ever run on this machine, read from its audit journal.
+        auto *page = new QWidget;
+        auto *l = new QVBoxLayout(page);
+        historyFilter_ = new QLineEdit;
+        historyFilter_->setPlaceholderText("Filter history by operation, device, user or outcome");
+        historyFilter_->setClearButtonEnabled(true);
+        history_ = makeTable({"Operation", "Outcome", "User", "Started", "Finished", "Detail"});
+        history_->setRootIsDecorated(true);
+        l->addWidget(historyFilter_);
+        l->addWidget(history_);
+        bottom_->addTab(page, "History");
+        connect(historyFilter_, &QLineEdit::textChanged, this, [this](const QString &f) {
+            for (int i = 0; i < history_->topLevelItemCount(); ++i) {
+                QTreeWidgetItem *it = history_->topLevelItem(i);
+                bool match = f.isEmpty();
+                for (int c = 0; c < it->columnCount() && !match; ++c)
+                    match = it->text(c).contains(f, Qt::CaseInsensitive);
+                for (int s = 0; s < it->childCount() && !match; ++s)
+                    match = it->child(s)->text(0).contains(f, Qt::CaseInsensitive);
+                it->setHidden(!match);
+            }
+        });
+        connect(bottom_, &QTabWidget::currentChanged, this, [this](int index) {
+            if (index == 3)
+                b_->requestHistory();
+        });
+        connect(b_, &Backend::historyReady, this, &MainWindow::showHistory);
+    }
 
     auto *top = new QSplitter(Qt::Horizontal);
     top->addWidget(tree_);
@@ -917,36 +960,6 @@ void MainWindow::renderPlan()
                        : "stormd re-checks the devices immediately before running and refuses if anything changed.");
 }
 
-void MainWindow::showJobs()
-{
-    jobs_->clear();
-    const QJsonArray jobs = b_->jobs();
-    auto when = [](const QJsonValue &v) {
-        const QDateTime t = QDateTime::fromString(v.toString(), Qt::ISODateWithMs);
-        return t.isValid() ? t.toLocalTime().toString("yyyy-MM-dd HH:mm:ss") : QString();
-    };
-    for (int i = jobs.size() - 1; i >= 0; --i) {
-        const QJsonObject j = jobs[i].toObject();
-        const QString state = j["state"].toString();
-        auto *row = addRow(jobs_, {j["title"].toString(), state, j["user"].toString(), when(j["started"]),
-                                   when(j["finished"]), j["error"].toString()});
-        row->setForeground(1, QColor(state == "succeeded" ? kGreen : state == "failed" || state == "refused" ? kRed : kAmber));
-        for (const QJsonValue &sv : j["steps"].toArray()) {
-            const QJsonObject s = sv.toObject();
-            QStringList argv;
-            for (const QJsonValue &a : s["argv"].toArray())
-                argv << a.toString();
-            auto *step = new QTreeWidgetItem(row, {argv.isEmpty() ? s["description"].toString() : quoteArgv(argv), s["ran"].toBool() ? QStringLiteral("exit %1").arg(s["exitCode"].toInt()) : "not run",
-                                                   "", when(s["started"]), when(s["finished"]), !s["error"].toString().isEmpty() ? s["error"].toString() : s["savedTo"].toString().isEmpty() ? QString() : "saved to " + s["savedTo"].toString()});
-            for (const char *stream : {"stdout", "stderr"})
-                for (const QString &l : s[stream].toString().split('\n', Qt::SkipEmptyParts))
-                    new QTreeWidgetItem(step, {QStringLiteral("%1: %2").arg(stream, l)});
-        }
-        row->setExpanded(i == jobs.size() - 1);
-    }
-    fitColumns(jobs_);
-    bottom_->setTabText(1, jobs.isEmpty() ? QStringLiteral("Jobs") : QStringLiteral("Jobs (%1)").arg(jobs.size()));
-}
 
 void MainWindow::showWarnings()
 {
@@ -958,4 +971,76 @@ void MainWindow::showWarnings()
     }
     fitColumns(warnings_);
     bottom_->setTabText(2, ws.isEmpty() ? QStringLiteral("Warnings") : QStringLiteral("Warnings (%1)").arg(ws.size()));
+}
+
+// ---- Jobs and history ------------------------------------------------------
+
+static QString localTime(const QJsonValue &v)
+{
+    const QDateTime t = QDateTime::fromString(v.toString(), Qt::ISODateWithMs);
+    return t.isValid() ? t.toLocalTime().toString("yyyy-MM-dd HH:mm:ss") : QString();
+}
+
+// One job with its steps and their output, as shown in both the Jobs and History tabs.
+static QTreeWidgetItem *addJobRow(QTreeWidget *table, const QJsonObject &j)
+{
+    const QString state = j["state"].toString();
+    auto *row = addRow(table, {j["title"].toString(), state, j["user"].toString(), localTime(j["started"]),
+                               localTime(j["finished"]), j["error"].toString()}, j["id"].toString());
+    row->setData(1, IdRole, state);
+    row->setForeground(1, QColor(state == "succeeded" ? kGreen : state == "failed" || state == "refused" ? kRed : kAmber));
+    for (const QJsonValue &sv : j["steps"].toArray()) {
+        const QJsonObject s = sv.toObject();
+        QStringList argv;
+        for (const QJsonValue &a : s["argv"].toArray())
+            argv << a.toString();
+        const QString detail = !s["error"].toString().isEmpty() ? s["error"].toString()
+                             : s["savedTo"].toString().isEmpty() ? QString() : "saved to " + s["savedTo"].toString();
+        auto *step = new QTreeWidgetItem(row, {argv.isEmpty() ? s["description"].toString() : quoteArgv(argv),
+                                               s["ran"].toBool() ? QStringLiteral("exit %1").arg(s["exitCode"].toInt()) : "not run",
+                                               "", localTime(s["started"]), localTime(s["finished"]), detail});
+        for (const char *stream : {"stdout", "stderr"})
+            for (const QString &l : s[stream].toString().split('\n', Qt::SkipEmptyParts))
+                new QTreeWidgetItem(step, {QStringLiteral("%1: %2").arg(stream, l)});
+    }
+    return row;
+}
+
+void MainWindow::showJobs()
+{
+    const QString selected = jobs_->currentItem() ? jobs_->currentItem()->data(0, IdRole).toString() : QString();
+    jobs_->clear();
+    const QJsonArray jobs = b_->jobs();
+    for (int i = jobs.size() - 1; i >= 0; --i) {
+        QTreeWidgetItem *row = addJobRow(jobs_, jobs[i].toObject());
+        row->setExpanded(i == jobs.size() - 1);
+        if (!selected.isEmpty() && row->data(0, IdRole).toString() == selected)
+            jobs_->setCurrentItem(row);
+    }
+    fitColumns(jobs_);
+    bottom_->setTabText(1, jobs.isEmpty() ? QStringLiteral("Jobs") : QStringLiteral("Jobs (%1)").arg(jobs.size()));
+    updateCancelButton();
+    if (bottom_->currentIndex() == 3)
+        b_->requestHistory();  // a job changing state is the moment the history changes
+}
+
+// Cancel applies to the selected job (or the job a selected step belongs to), while it can still be stopped.
+void MainWindow::updateCancelButton()
+{
+    QTreeWidgetItem *item = jobs_->currentItem();
+    while (item && item->parent())
+        item = item->parent();
+    const QString state = item ? item->data(1, IdRole).toString() : QString();
+    const bool active = state == "queued" || state == "validating" || state == "running";
+    cancel_->setEnabled(active && b_->cannotExecuteReason().isEmpty());
+    cancel_->setProperty("job", item ? item->data(0, IdRole) : QVariant());
+}
+
+void MainWindow::showHistory(const QJsonArray &records)
+{
+    history_->clear();
+    for (int i = records.size() - 1; i >= 0; --i)
+        addJobRow(history_, records[i].toObject());
+    fitColumns(history_);
+    emit historyFilter_->textChanged(historyFilter_->text());
 }

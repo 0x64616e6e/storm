@@ -46,7 +46,7 @@ QString backupName(QString device);
 qint64 parseSize(const QString &text);
 QString missingCapability(const Topology &t, const QString &id);
 void planMount(const Topology &t, const Node &n, const QJsonObject &params, const PlanContext &ctx, Plan &p);
-void planUnmount(const Topology &t, const Node &m, Plan &p);
+void planUnmount(const Topology &t, const Node &m, const QString &mode, const PlanContext &ctx, Plan &p);
 QString stableDevice(const Topology &t, const Node &n, QString *how);
 QString fstabAddObstacle(const Topology &t, const Node &n);
 void appendMountSteps(const Topology &t, const QString &fs, const QString &dev, const QString &mp, bool readOnly, const QString &description, Plan &p);

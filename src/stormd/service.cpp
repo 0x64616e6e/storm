@@ -1,5 +1,6 @@
 #include "service.h"
 
+#include "core/holders.h"
 #include "core/protocol.h"
 
 #include <QFileInfo>
@@ -182,7 +183,7 @@ QJsonObject Service::handle(Client &c, const QString &method, const QJsonObject 
     if (method == "plan.create") {
         PlanContext ctx;
         ctx.capabilities = engine_->capabilities();
-        ctx.dirExists = [](const QString &p) { return QFileInfo(p).isDir(); };
+        useSystemChecks(ctx);
         Plan p = makePlan(engine_->topology(), params.value("op").toString(), params.value("target").toString(),
                           params.value("params").toObject(), ctx);
         p.id = QUuid::createUuid().toString(QUuid::WithoutBraces);

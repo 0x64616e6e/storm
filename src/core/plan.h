@@ -67,11 +67,15 @@ struct Action {
     bool enabled = true;
     QString reason;
     QVector<ParamSpec> params;
+    bool advanced = false;  // shown apart from the everyday actions
 };
 
 struct PlanContext {
     std::function<bool(const QString &)> dirExists;  // null: not checked
     QJsonArray capabilities;
+    // What is using the filesystem mounted at a path right now; null: not checked.
+    std::function<QStringList(const QString &)> holders;
+    bool holdersComplete = true;  // false when only the caller's own processes are visible
 };
 
 QVector<Action> actionsFor(const Topology &t, const QString &nodeId);

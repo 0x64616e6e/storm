@@ -4,6 +4,7 @@
 #include "core/build.h"
 #include "core/ext.h"
 #include "core/fstab.h"
+#include "core/holders.h"
 #include "core/layout.h"
 #include "core/plan.h"
 #include "stormd/jobs.h"
@@ -911,6 +912,95 @@ private slots:
         QVERIFY(!makePlan(t, "fs.check", "partition:ada1p2", {{"mode", "repair safely"}}, ctx()).warnings.filter("not chkdsk").isEmpty());
         // The mounted FAT partition cannot be checked until it is unmounted.
         QVERIFY(makePlan(t, "fs.check", "partition:ada0p1", {}, ctx()).blockers.join(' ').contains("Unmount /boot/efi first"));
+    }
+
+    void whoIsUsingAFilesystem()
+    {
+        // Real fstat(1) output, plus a row for another filesystem that must be ignored.
+        const QString fstat =
+            "USER     CMD          PID   FD MOUNT      INUM MODE         SZ|DV R/W\n"
+            "dann     firefox    26886   wd /home/dann     34 drwxr-xr-x      36  r\n"
+            "dann     firefox    26886   19 /home/dann    442 -rw-r--r--       0  w\n"
+            "dann     firefox    26886   30 /home/dann 538261 -rw-r--r--  4455982  r\n"
+            "root     sshd        1201 text /        9912 -r-xr-xr-x  1203112  r\n"
+            "alice    vim         4410    4 /home/dann    777 -rw-------    1024  r\n";
+        const QStringList users = parseFstat(fstat, "/home/dann");
+        QCOMPARE(users.size(), 2);
+        QCOMPARE(users[0], QString("vim (process 4410, user alice): 1 open file"));
+        QCOMPARE(users[1], QString("firefox (process 26886, user dann): working directory, 2 open files, writing"));
+        QVERIFY(parseFstat(fstat, "/mnt").isEmpty());
+
+        const QString md = "md0\tvnode\t   64M\t/data/images/disk.img\nmd1\tswap\t    1G\t-\nmd2\tvnode\t  10M\t/database/x.img\n";
+        QCOMPARE(parseMdconfig(md, "/data"), QStringList{"memory disk md0, backed by the file /data/images/disk.img"});
+        QVERIFY(parseMdconfig(md, "/dat").isEmpty());  // a path prefix is not a parent directory
+        QCOMPARE(parseJls("jid=3 name=web path=/jails/web\njid=4 name=db path=/tank/db\n", "/jails"),
+                 QStringList{"jail web (id 3), rooted at /jails/web"});
+        QCOMPARE(parseExports("# comment\n/data/pub /data/src -ro -network 10.0.0.0/24\n/other host1\nV4: /data\n", "/data"),
+                 QStringList({"NFS export of /data/pub in /etc/exports", "NFS export of /data/src in /etc/exports"}));
+    }
+
+    void unmountWorkflow()
+    {
+        const Topology t = buildTopology(inputs());
+        QStringList busy{"vim (process 7, user alice): 1 open file"};
+        PlanContext c = ctx();
+        c.holders = [&](const QString &mp) { return mp == "/tank/home/alice" ? busy : QStringList(); };
+
+        // In use: a plain unmount is not attempted, and says who to close.
+        Plan p = makePlan(t, "unmount", "mount:/tank/home/alice", {}, c);
+        QVERIFY(!p.executable());
+        QVERIFY2(p.blockers.join(' ').contains("Still in use by: vim (process 7, user alice)"), qPrintable(p.blockers.join(' ')));
+
+        // Forcing is its own destructive plan, confirmed by typing the mount point.
+        p = makePlan(t, "unmount.force", "mount:/tank/home/alice", {}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("/tank/home/alice"));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "unmount", "-f", "tank/home/alice"}));
+        QCOMPARE(p.affected, busy);
+        QVERIFY(!p.warnings.filter("not yet written to disk is lost").isEmpty());
+        QVERIFY(validatePlan(p, t, c).isEmpty());
+        // If a different set of programs would be cut off than the one reviewed, it is refused.
+        busy << "tar (process 9, user root): 3 open files, writing";
+        QVERIFY(validatePlan(p, t, c).contains("affected objects changed"));
+        QCOMPARE(makePlan(t, "unmount.force", "mount:/boot/efi", {}, c).steps[0].argv, QStringList({"umount", "-f", "/boot/efi"}));
+
+        // Not in use: goes ahead, and the plan says nothing was found.
+        busy.clear();
+        p = makePlan(t, "unmount", "mount:/tank/home/alice", {}, c);
+        QVERIFY(p.executable());
+        bool sawNothing = false;
+        for (const Fact &f : p.facts)
+            sawNothing = sawNothing || (f.label == "In use by" && f.value == "Nothing found");
+        QVERIFY(sawNothing);
+        c.holdersComplete = false;
+        QVERIFY(!makePlan(t, "unmount", "mount:/tank/home/alice", {}, c).warnings.filter("only see your own processes").isEmpty());
+        // With no way to ask, the plan says the kernel will be the judge.
+        QVERIFY(!makePlan(t, "unmount", "mount:/tank/home/alice", {}, ctx()).warnings.filter("Device busy").isEmpty());
+
+        // A whole tree, deepest first.
+        c.holdersComplete = true;
+        p = makePlan(t, "unmount.tree", "mount:/tank", {}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.affected, QStringList({"/tank/home/alice", "/tank/home", "/tank"}));
+        QCOMPARE(p.steps.size(), 3);
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "unmount", "tank/home/alice"}));
+        QCOMPARE(p.steps[2].argv, QStringList({"zfs", "unmount", "tank"}));
+        busy = QStringList{"vim (process 7, user alice): 1 open file"};
+        QVERIFY(makePlan(t, "unmount.tree", "mount:/tank", {}, c).blockers.join(' ').contains("/tank/home/alice: vim"));
+        for (const char *op : {"unmount", "unmount.tree", "unmount.force"})
+            QVERIFY2(!makePlan(t, op, "mount:/", {}, c).executable(), op);
+        QVERIFY(makePlan(t, "unmount.force", "mount:/tank/home", {}, c).blockers.join(' ').contains("Unmount /tank/home/alice first"));
+
+        auto ops = [&](const QString &node) {
+            QStringList l;
+            for (const Action &a : actionsFor(t, node))
+                l << a.op + (a.advanced ? "(advanced)" : "") + (a.enabled ? "" : "!");
+            return l;
+        };
+        QCOMPARE(ops("mount:/tank/home/alice"), QStringList({"unmount", "unmount.force(advanced)"}));
+        QCOMPARE(ops("mount:/tank/home"), QStringList({"unmount!", "unmount.tree", "unmount.force(advanced)!"}));
+        QCOMPARE(ops("mount:/"), QStringList({"unmount!", "unmount.force(advanced)!"}));
     }
 
     void growTuneAndRelabel()

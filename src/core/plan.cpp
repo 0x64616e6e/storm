@@ -99,6 +99,15 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         const Node *m = t.node(mountId);
         const QString why = unmountObstacle(t, *m);
         out.push_back({"unmount", mountId, "Unmount " + m->name, why.isEmpty(), why, {}});
+        bool hasChildren = false;
+        for (const QString &a : t.above(mountId))
+            hasChildren = hasChildren || t.node(a)->kind == "mount";
+        if (hasChildren && m->name != "/")
+            out.push_back({"unmount.tree", mountId, QStringLiteral("Unmount %1 and everything below it").arg(m->name), true, {}, {}});
+        // Forcing is for when something will not let go; it is kept apart from the everyday actions.
+        Action force{"unmount.force", mountId, "Force unmount " + m->name, why.isEmpty(), why, {}};
+        force.advanced = true;
+        out.push_back(force);
     };
 
     if (isProvider(*n)) {
@@ -186,7 +195,7 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     const Format *format = formatFor(op);
     if (format) planFormat(t, *n, *format, params, ctx, p);
     else if (op == "mount") planMount(t, *n, params, ctx, p);
-    else if (op == "unmount") planUnmount(t, *n, p);
+    else if (op == "unmount" || op == "unmount.tree" || op == "unmount.force") planUnmount(t, *n, op, ctx, p);
     else if (op == "zfs.snapshot") planSnapshot(t, *n, params, p);
     else if (op == "zpool.scrub") planScrub(*n, p);
     else if (op == "gpart.destroy") planDestroyTable(t, *n, p);

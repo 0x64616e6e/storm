@@ -51,6 +51,7 @@ then limited and commands fail with permission errors):
 | `src/core/plan.*` | Plan format, action list, dispatch, revalidation |
 | `src/core/plan_*.cpp` | The operations, one file per area: mount and fstab, ZFS, partitions, filesystems, maintenance |
 | `src/core/ext.*` | Which ext2/3/4 feature flags FreeBSD's driver accepts, from the kernel source |
+| `src/core/holders.*` | What is using a mounted filesystem: processes, memory disks, jails, NFS exports |
 | `src/core/fstab.*` | `/etc/fstab` as an editable document that preserves untouched lines |
 | `src/core/capabilities.*` | Optional tools and drivers, with install hints |
 | `src/core/engine.*`, `watcher.*` | Background discovery, devd and mount-table events |
@@ -82,7 +83,8 @@ classes, ZFS pools / vdevs / datasets / snapshots / clones, dataset properties
 with their source, mounts, swap, health (smartctl or nvmecontrol), capability
 detection, warnings.
 
-Operations: mount, unmount, add and remove /etc/fstab entries, ZFS snapshot
+Operations: mount, unmount (showing what is using the filesystem, with whole-tree
+and forced variants), add and remove /etc/fstab entries, ZFS snapshot
 (optionally recursive), start a scrub, and partition tables: create (GPT, MBR,
 BSD), destroy, save, restore a saved one, repair a corrupt one; partitions:
 add in free space, delete, resize, change type or label; format as UFS, FAT,

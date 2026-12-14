@@ -1,5 +1,6 @@
 #include "backend.h"
 
+#include "core/holders.h"
 #include "core/protocol.h"
 
 #include <QFileInfo>
@@ -172,7 +173,7 @@ void LocalBackend::requestPlan(const QString &op, const QString &target, const Q
 {
     PlanContext ctx;
     ctx.capabilities = engine_.capabilities();
-    ctx.dirExists = [](const QString &p) { return QFileInfo(p).isDir(); };
+    useSystemChecks(ctx);
     Plan p = makePlan(engine_.topology(), op, target, params, ctx);
     p.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     p.created = QDateTime::currentDateTimeUtc();

@@ -50,34 +50,91 @@ void planMount(const Topology &t, const Node &n, const QJsonObject &params, cons
     appendMountSteps(t, fs, "/dev/" + n.name, mp, ro, "Mount the filesystem", p);
 }
 
-void planUnmount(const Topology &t, const Node &m, Plan &p)
+// `mount` and everything mounted below it, deepest first, ending with `mount` itself.
+static QStringList mountTree(const Topology &t, const QString &mountId)
 {
-    p.title = QStringLiteral("Unmount %1").arg(m.name);
-    p.danger = Danger::Caution;
+    QStringList order;
+    std::function<void(const QString &)> walk = [&](const QString &id) {
+        for (const QString &a : t.above(id))
+            if (t.node(a)->kind == "mount")
+                walk(a);
+        order << id;
+    };
+    walk(mountId);
+    return order;
+}
+
+// mode: "unmount" (this filesystem only), "unmount.tree" (with everything
+// mounted below it) or "unmount.force" (even though it is in use).
+void planUnmount(const Topology &t, const Node &m, const QString &mode, const PlanContext &ctx, Plan &p)
+{
+    const bool tree = mode == "unmount.tree", force = mode == "unmount.force";
+    p.title = tree ? QStringLiteral("Unmount %1 and everything mounted below it").arg(m.name)
+            : force ? QStringLiteral("Force unmount %1").arg(m.name) : QStringLiteral("Unmount %1").arg(m.name);
+    p.danger = force ? Danger::Destructive : Danger::Caution;
     if (m.kind != "mount") {
         p.blockers << "Not a mounted filesystem.";
         return;
     }
+    const QStringList targets = tree ? mountTree(t, m.id) : QStringList{m.id};
     const QString why = unmountObstacle(t, m);
-    if (!why.isEmpty())
+    if (!why.isEmpty() && !(tree && m.name != "/"))
         p.blockers << why;
     p.facts.push_back({"Mounted", QStringLiteral("%1 (%2) from %3").arg(m.name, m.str("fstype"), m.str("source"))});
     describeBacking(t, m.id, p);
-    for (const char *sys : {"/usr", "/var", "/tmp", "/boot", "/etc", "/home"})
-        if (m.name == sys || m.name.startsWith(QString(sys) + '/')) {
-            p.warnings << QStringLiteral("%1 is part of the running system; unmounting it can disrupt services and sessions.").arg(m.name);
-            break;
-        }
-    p.warnings << "Open files are checked by the kernel when the command runs: if anything is still using "
-                  "the filesystem the unmount fails with 'Device busy'. STORM never forces an unmount here.";
+    for (const QString &id : targets) {
+        const QString name = t.node(id)->name;
+        bool system = false;
+        for (const char *sys : {"/usr", "/var", "/tmp", "/boot", "/etc", "/home"})
+            system = system || name == sys || name.startsWith(QString(sys) + '/');
+        if (system)
+            p.warnings << QStringLiteral("%1 is part of the running system; unmounting it can disrupt services and sessions.").arg(name);
+    }
+
+    // Who is using it right now.
+    QStringList holders;
+    if (ctx.holders) {
+        for (const QString &id : targets)
+            for (const QString &h : ctx.holders(t.node(id)->name))
+                holders << (targets.size() > 1 ? t.node(id)->name + ": " + h : h);
+        QString shown = holders.mid(0, 12).join("; ");
+        if (holders.size() > 12)
+            shown += QStringLiteral("; and %1 more").arg(holders.size() - 12);
+        p.facts.push_back({"In use by", holders.isEmpty() ? QStringLiteral("Nothing found") : shown});
+        if (!holders.isEmpty() && !force)
+            p.blockers << QStringLiteral("Still in use by: %1. Close these first; otherwise the unmount fails with 'Device busy'.").arg(shown);
+        if (!ctx.holdersComplete)
+            p.warnings << "STORM is not running through the root stormd service, so it can only see your own processes. "
+                          "Something else may still be using the filesystem.";
+    } else if (!force) {
+        p.warnings << "Open files are checked by the kernel when the command runs: if anything is still using "
+                      "the filesystem the unmount fails with 'Device busy'.";
+    }
+    if (tree)
+        for (const QString &id : targets)
+            p.affected << t.node(id)->name;
+    if (force) {
+        p.affected = holders;  // if who gets cut off changes after review, the plan is refused
+        p.confirmToken = m.name;
+        p.confirmPrompt = QStringLiteral("Type the mount point (%1) to confirm:").arg(m.name);
+        p.warnings << "A forced unmount pulls the filesystem out from under whatever is using it. Those programs get errors "
+                      "on every further access, and anything they have not yet written to disk is lost.";
+    }
     if (!p.blockers.isEmpty())
         return;
+
+    if (tree && targets.size() > 1)
+        p.changes << QStringLiteral("Unmount %1 filesystems, deepest first").arg(targets.size());
     p.changes << QStringLiteral("%1 will no longer be accessible until it is mounted again").arg(m.name);
     p.changes << "Persistent configuration (/etc/fstab, ZFS properties) is not changed";
-    if (m.str("fstype") == "zfs")
-        p.steps.push_back({"Unmount the dataset", {"zfs", "unmount", m.str("source")}, true});
-    else
-        p.steps.push_back({"Unmount the filesystem", {"umount", m.name}, true});
+    for (const QString &id : targets) {
+        const Node *target = t.node(id);
+        QStringList argv = target->str("fstype") == "zfs" ? QStringList{"zfs", "unmount"} : QStringList{"umount"};
+        if (force)
+            argv << "-f";
+        argv << (target->str("fstype") == "zfs" ? target->str("source") : target->name);
+        p.steps.push_back({QStringLiteral("%1 %2").arg(force ? "Force unmount" : "Unmount", target->name), argv, true});
+    }
 }
 
 // ---- /etc/fstab ------------------------------------------------------------

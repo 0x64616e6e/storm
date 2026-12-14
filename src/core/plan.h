@@ -17,6 +17,7 @@ struct Step {
     QString description;
     QStringList argv;       // executed directly, never through a shell
     bool cancelSafe = true; // false: must not be interrupted once started
+    QString capture;        // non-empty: stormd saves this step's stdout to a backup file with this label
 };
 
 struct Fact {

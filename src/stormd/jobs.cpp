@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QUuid>
 
 namespace storm {
@@ -43,7 +44,7 @@ QJsonObject Job::toJson() const
     for (const StepRecord &s : steps)
         ss.append(QJsonObject{{"description", s.description}, {"argv", QJsonArray::fromStringList(s.argv)},
                               {"ran", s.ran}, {"exitCode", s.exitCode}, {"stdout", s.out}, {"stderr", s.err},
-                              {"error", s.error}, {"started", stamp(s.started)}, {"finished", stamp(s.finished)}});
+                              {"error", s.error}, {"savedTo", s.savedTo}, {"started", stamp(s.started)}, {"finished", stamp(s.finished)}});
     return {{"id", id}, {"state", state}, {"op", plan.op}, {"target", plan.target}, {"title", plan.title},
             {"params", plan.params}, {"user", user}, {"uid", static_cast<qint64>(uid)}, {"error", error},
             {"queued", stamp(queued)}, {"started", stamp(started)}, {"finished", stamp(finished)}, {"steps", ss}};
@@ -92,6 +93,7 @@ QString JobManager::submit(const Plan &plan, const QString &user, uint uid, QStr
         StepRecord r;
         r.description = s.description;
         r.argv = s.argv;
+        r.capture = s.capture;
         j.steps << r;
     }
     // No audit trail, no execution.
@@ -208,6 +210,16 @@ void JobManager::runStep(const QString &id, int index)
         } else if (job->cancelRequested) {
             finish(*job, "cancelled", "Cancelled after: " + r.description);
         } else {
+            // A backup step only counts if its output is safely on disk.
+            if (!r.capture.isEmpty()) {
+                QString why;
+                r.savedTo = saveBackup(*job, r, &why);
+                if (r.savedTo.isEmpty()) {
+                    r.error = why;
+                    finish(*job, "failed", QStringLiteral("%1: %2. Nothing has been changed.").arg(r.description, why));
+                    return;
+                }
+            }
             runStep(id, index + 1);
         }
     };
@@ -217,6 +229,30 @@ void JobManager::runStep(const QString &id, int index)
             done(p->errorString());
     });
     p->start(prog, rec.argv.mid(1));
+}
+
+QString JobManager::saveBackup(const Job &job, const StepRecord &step, QString *error) const
+{
+    if (step.out.isEmpty() || step.out.size() >= kMaxCapture) {
+        *error = step.out.isEmpty() ? "the command produced no output to save" : "the output is too large to save";
+        return {};
+    }
+    QString label = step.capture;
+    static const QRegularExpression unsafe(QStringLiteral("[^A-Za-z0-9._-]"));
+    label.replace(unsafe, "_");
+    const QString dir = QFileInfo(journal_->path()).absolutePath() + "/backups";
+    const QString path = QStringLiteral("%1/%2-%3-%4.txt").arg(dir,
+        QDateTime::currentDateTimeUtc().toString("yyyyMMdd-HHmmss"), job.id.left(8), label);
+    QDir().mkpath(dir);
+    QFile f(path);
+    const QByteArray data = step.out.toUtf8();
+    if (!f.open(QIODevice::WriteOnly | QIODevice::NewOnly) || !f.setPermissions(QFile::ReadOwner | QFile::WriteOwner)
+        || f.write(data) != data.size() || !f.flush()) {
+        *error = QStringLiteral("cannot save backup %1: %2").arg(path, f.errorString());
+        f.remove();
+        return {};
+    }
+    return path;
 }
 
 void JobManager::finish(Job &job, const QString &state, const QString &error)

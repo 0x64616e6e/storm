@@ -337,6 +337,96 @@ private slots:
         QCOMPARE(q.created, p.created);
     }
 
+    void destructivePlanNeedsSerialAndAnIdleDevice()
+    {
+        const RawInputs in = inputs();
+        const Topology t = buildTopology(in);
+        const Plan p = makePlan(t, "gpart.destroy", "disk:da0", {}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("B123"));  // serial USB123
+        QVERIFY(!p.confirmPrompt.contains("B123"));
+        QCOMPARE(p.affected, QStringList{"da0s1"});
+        QCOMPARE(p.steps.size(), 2);
+        // The table is saved first, and the destroy step is not interruptible.
+        QCOMPARE(p.steps[0].argv, QStringList({"gpart", "backup", "da0"}));
+        QCOMPARE(p.steps[0].capture, QString("gpart-backup-da0"));
+        QCOMPARE(p.steps[1].argv, QStringList({"gpart", "destroy", "-F", "da0"}));
+        QVERIFY(!p.steps[1].cancelSafe);
+        bool sawData = false;
+        for (const Fact &f : p.facts)
+            sawData = sawData || (f.label == "Current data" && f.value.contains("da0s1: msdosfs"));
+        QVERIFY(sawData);
+        const Plan q = Plan::fromJson(p.toJson());
+        QCOMPARE(q.steps[0].capture, p.steps[0].capture);
+        QCOMPARE(q.confirmToken, p.confirmToken);
+
+        // A disk carrying a mounted filesystem, swap and a pool member is refused, with each reason.
+        const Plan busy = makePlan(t, "gpart.destroy", "disk:ada0", {}, ctx());
+        QVERIFY(!busy.executable());
+        QVERIFY(busy.steps.isEmpty());
+        const QString why = busy.blockers.join('\n');
+        QVERIFY2(why.contains("Unmount /boot/efi first"), qPrintable(why));
+        QVERIFY2(why.contains("Turn off swap on ada0p2"), qPrintable(why));
+        QVERIFY2(why.contains("ZFS pool 'tank'"), qPrintable(why));
+        QVERIFY2(!why.contains("/tank/home"), qPrintable(why));  // covered by the pool reason
+        QVERIFY(!busy.warnings.filter("boot partition").isEmpty());
+
+        // Members of a gmirror and devices without a table.
+        QVERIFY(!makePlan(t, "gpart.destroy", "disk:ada2", {}, ctx()).executable());
+        for (const Action &a : actionsFor(t, "disk:ada2"))
+            QVERIFY(a.op != "gpart.destroy");
+        for (const Action &a : actionsFor(t, "disk:ada0"))
+            if (a.op == "gpart.destroy")
+                QVERIFY(!a.enabled && !a.reason.isEmpty());
+
+        // Something unknown has a partition open for writing.
+        RawInputs open = in;
+        open.geomXml.replace("<mode>r0w0e0</mode><name>da0s1</name>", "<mode>r1w1e0</mode><name>da0s1</name>");
+        QVERIFY(makePlan(buildTopology(open), "gpart.destroy", "disk:da0", {}, ctx()).blockers.join(' ').contains("open for writing"));
+
+        // A different stick in the same slot invalidates the reviewed plan.
+        RawInputs swapped = in;
+        swapped.geomXml.replace("USB123", "USB999");
+        QVERIFY(!validatePlan(p, buildTopology(swapped), ctx()).isEmpty());
+        QVERIFY(validatePlan(p, t, ctx()).isEmpty());
+
+        // Without a serial number the device name has to be typed instead.
+        RawInputs anon = in;
+        anon.geomXml.replace("<ident>USB123</ident>", "");
+        QCOMPARE(makePlan(buildTopology(anon), "gpart.destroy", "disk:da0", {}, ctx()).confirmToken, QString("da0"));
+    }
+
+    void backupStepMustReachDiskBeforeAnythingElseRuns()
+    {
+        QTemporaryDir dir;
+        Journal journal(dir.filePath("audit.jsonl"));
+        JobManager jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
+                        [](const Plan &, const Topology &) { return QString(); }, &journal);
+        auto plan = [](const QStringList &backupArgv) {
+            Plan p;
+            p.title = "t";
+            p.steps = {{"Save the table", backupArgv, true, "gpart-backup-da0/../x"}, {"Destroy", {"echo", "destroyed"}, false, {}}};
+            return p;
+        };
+        QString err;
+        const QString ok = jobs.submit(plan({"echo", "GPT 128"}), "u", 1, &err);
+        QTRY_COMPARE(jobs.job(ok)->state, QString("succeeded"));
+        const QString saved = jobs.job(ok)->steps[0].savedTo;
+        QVERIFY2(saved.startsWith(dir.filePath("backups/")), qPrintable(saved));
+        QVERIFY(!saved.mid(dir.filePath("backups/").size()).contains('/'));  // the label cannot escape the directory
+        QFile f(saved);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("GPT 128\n"));
+        QVERIFY(!(f.permissions() & (QFile::ReadGroup | QFile::ReadOther)));
+
+        // No backup output: the destructive step never starts.
+        const QString bad = jobs.submit(plan({"true"}), "u", 1, &err);
+        QTRY_COMPARE(jobs.job(bad)->state, QString("failed"));
+        QVERIFY(jobs.job(bad)->error.contains("Nothing has been changed"));
+        QVERIFY(!jobs.job(bad)->steps[1].ran);
+    }
+
     // ---- Job runner ----
 
     void jobsRunStepsAndJournal()

@@ -49,7 +49,7 @@ then limited and commands fail with permission errors):
 | `src/core/collect.*` | Reads those raw inputs from the running system |
 | `src/core/layout.*` | Partition layout with free space, alignment, topology warnings |
 | `src/core/plan.*` | Plan format, action list, dispatch, revalidation |
-| `src/core/plan_*.cpp` | The operations, one file per area: mount and fstab, ZFS, partitions, filesystems, maintenance, TRIM, devices, boot, ZFS pools, their devices and their upkeep |
+| `src/core/plan_*.cpp` | The operations, one file per area: mount and fstab, ZFS, partitions, filesystems, maintenance, TRIM, devices, boot, ZFS pools, their devices and upkeep, datasets |
 | `src/core/ext.*` | Which ext2/3/4 feature flags FreeBSD's driver accepts, from the kernel source |
 | `src/core/holders.*` | What is using a mounted filesystem: processes, memory disks, jails, NFS exports |
 | `src/core/fstab.*` | `/etc/fstab` as an editable document that preserves untouched lines |
@@ -106,11 +106,13 @@ Operations:
 - **ZFS pool devices:** take offline and bring online, clear error counters,
   replace, attach and detach mirror members, add data, log, cache, special and
   spare devices, remove log, cache and spare devices.
-- **ZFS datasets:** create snapshots (optionally recursive).
+- **ZFS datasets:** create filesystems and volumes, rename and move, promote
+  clones, destroy; create snapshots (optionally recursive).
 
 The GUI can cancel jobs and browse the audit history.
 
-Not implemented yet: ZFS dataset management, GELI and
+Not implemented yet: ZFS property editing, snapshot management and encrypted
+datasets, GELI and
 the GEOM RAID classes, whole-device sanitize, UEFI loader management and
 write-cache control.
 

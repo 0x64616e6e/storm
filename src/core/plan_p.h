@@ -97,6 +97,13 @@ inline QString inUseReasonFor(const Topology &t, const Node &n) { return inUseRe
 QStringList poolCandidates(const Topology &t);
 const Node *candidateDevice(const Topology &t, const QString &choice);
 
+// plan_dataset.cpp
+void planDatasetCreate(const Topology &t, const Node &parent, const QString &op, const QJsonObject &params, Plan &p);
+void planDatasetRename(const Topology &t, const Node &n, const QJsonObject &params, const PlanContext &ctx, Plan &p);
+void planDatasetPromote(const Topology &t, const Node &n, Plan &p);
+void planDatasetDestroy(const Topology &t, const Node &n, const PlanContext &ctx, Plan &p);
+void datasetActions(const Topology &t, const Node &n, QVector<Action> &out);
+
 // plan_poolmaint.cpp
 void planPoolMaintenance(const Topology &t, const Node &pool, const QString &op, const QJsonObject &params, Plan &p);
 void poolMaintenanceActions(const Topology &t, const Node &pool, QVector<Action> &out);

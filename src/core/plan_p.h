@@ -97,6 +97,11 @@ inline QString inUseReasonFor(const Topology &t, const Node &n) { return inUseRe
 QStringList poolCandidates(const Topology &t);
 const Node *candidateDevice(const Topology &t, const QString &choice);
 
+// plan_graid.cpp
+void planRaidCreate(const Topology &t, const QJsonObject &params, Plan &p);
+void planRaid(const Topology &t, const Node &n, const QString &op, const QJsonObject &params, Plan &p);
+void raidActions(const Topology &t, const QString &nodeId, QVector<Action> &out);
+
 // plan_geli.cpp
 void planGeli(const Topology &t, const Node &n, const QString &op, const QJsonObject &params, Plan &p);
 void geliActions(const Topology &t, const Node &n, QVector<Action> &out);
@@ -114,6 +119,7 @@ void planDatasetProperty(const Topology &t, const Node &n, const QString &op, co
 void propertyActions(const Node &n, QVector<Action> &out);
 
 // plan_dataset.cpp
+void planDatasetKey(const Topology &t, const Node &n, const QString &op, const QJsonObject &params, const PlanContext &ctx, Plan &p);
 void planDatasetCreate(const Topology &t, const Node &parent, const QString &op, const QJsonObject &params, Plan &p);
 void planDatasetRename(const Topology &t, const Node &n, const QJsonObject &params, const PlanContext &ctx, Plan &p);
 void planDatasetPromote(const Topology &t, const Node &n, Plan &p);

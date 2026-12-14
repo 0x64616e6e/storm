@@ -95,6 +95,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
     if (nodeId == "overview:") {
         out.push_back({"cam.rescan", "meta:discovery", "Look for new storage devices", true, {}, {}});
         poolActions(t, nodeId, out);
+        raidActions(t, nodeId, out);
         return out;
     }
     const Node *n = t.node(nodeId);
@@ -195,6 +196,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
     }
     poolActions(t, nodeId, out);
     vdevActions(t, nodeId, out);
+    raidActions(t, nodeId, out);
     if (n->kind == "snapshot")
         snapshotActions(t, *n, out);
     return out;
@@ -227,9 +229,12 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "zfs.rename") planDatasetRename(t, *n, params, ctx, p);
     else if (op == "zfs.set" || op == "zfs.inherit") planDatasetProperty(t, *n, op, params, ctx, p);
     else if (op == "zfs.promote") planDatasetPromote(t, *n, p);
+    else if (op == "zfs.loadkey" || op == "zfs.unloadkey" || op == "zfs.changekey") planDatasetKey(t, *n, op, params, ctx, p);
     else if (op == "zfs.destroy") planDatasetDestroy(t, *n, ctx, p);
     else if (op.startsWith("glabel.")) planGlabel(t, *n, op, params, p);
     else if (op.startsWith("geli.")) planGeli(t, *n, op, params, p);
+    else if (op == "graid.create") planRaidCreate(t, params, p);
+    else if (op == "graid.destroy" || op.startsWith("gmirror.")) planRaid(t, *n, op, params, p);
     else if (op.startsWith("vdev.")) planVdev(t, *n, op, params, p);
     else if (op.startsWith("zpool.scrub.") || op.startsWith("zpool.trim") || op == "zpool.set" || op == "zpool.upgrade")
         planPoolMaintenance(t, *n, op, params, p);

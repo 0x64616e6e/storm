@@ -885,8 +885,19 @@ void MainWindow::showHealth(const Node &n)
         if (!n.str("configured_ashift").isEmpty())
             line("ashift (configured / physical)", n.str("configured_ashift") + " / " + n.str("physical_ashift"));
         html += "</table>";
+    } else if (n.kind == "geom" && n.attrs.contains("components")) {
+        const QString st = n.str("geom.state");
+        html += QStringLiteral("<h3 style='color:%1'>%2</h3><table>").arg(st == "COMPLETE" || st == "UP" ? kGreen : st.isEmpty() ? kAmber : kRed,
+                                                                         esc(st.isEmpty() ? QStringLiteral("State not reported") : st));
+        for (const QJsonValue &c : n.attrs.value("components").toArray()) {
+            const QJsonObject member = c.toObject();
+            const QString progress = member.value("synchronized").toString();
+            line("Member " + member.value("name").toString(),
+                 member.value("state").toString() + (progress.isEmpty() ? QString() : QStringLiteral(", rebuilding: %1 done").arg(progress)));
+        }
+        html += "</table>";
     } else {
-        html = "<i>Health is reported for disks, pools and vdevs. See the Stack tab for what this object is built on.</i>";
+        html = "<i>Health is reported for disks, pools, vdevs and GEOM arrays. See the Stack tab for what this object is built on.</i>";
     }
     for (const Warning &w : topologyWarnings(b_->topology()))
         if (w.nodeId == n.id || (n.kind == "pool" && w.nodeId.startsWith("vdev:" + n.name + '/')))

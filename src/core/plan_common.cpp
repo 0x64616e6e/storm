@@ -62,6 +62,8 @@ QString datasetMountObstacle(const Node &n)
         return "Volumes are not mounted directly.";
     if (n.str("mounted") == "yes")
         return QStringLiteral("Already mounted at %1.").arg(n.str("mountpoint"));
+    if (n.str("keystatus") == "unavailable")
+        return QStringLiteral("%1 is encrypted and locked. Unlock %2 first.").arg(n.name, n.str("encryptionroot").isEmpty() ? QStringLiteral("it") : n.str("encryptionroot"));
     if (n.str("canmount") == "off")
         return "The dataset has canmount=off.";
     const QString mp = n.str("mountpoint");

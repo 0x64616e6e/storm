@@ -60,6 +60,8 @@ static GeomGeom readGeom(QXmlStreamReader &x)
                 if (x.name() == u"provider") {
                     c.providerRef = x.attributes().value("ref").toString();
                     x.skipCurrentElement();
+                } else if (x.name() == u"config") {
+                    c.config = readConfig(x);
                 } else if (x.name() == u"mode") {
                     c.mode = x.readElementText();
                 } else {
@@ -420,6 +422,15 @@ struct Builder {
                     for (const GeomProvider &p : g.providers)
                         t.link(lower, byRef.value(p.id),
                                c.name == "PART" ? "partition" : c.name.toLower());
+                    // Software RAID classes report each member's state, and how far a rebuild has got.
+                    if (c.name == "MIRROR" || c.name == "STRIPE" || c.name == "CONCAT" || c.name == "RAID3")
+                        for (const GeomProvider &p : g.providers) {
+                            const QString id = byRef.value(p.id);
+                            QJsonArray members = t.node(id)->attrs.value("components").toArray();
+                            members.append(QJsonObject{{"name", t.node(lower)->name}, {"state", con.config.value("State")},
+                                                       {"synchronized", con.config.value("Synchronized")}});
+                            t.setAttr(id, "components", members);
+                        }
                 }
             }
         }
@@ -612,6 +623,10 @@ struct Builder {
                 a["creation"] = f[14].toLongLong();
                 if (snap)
                     a["holds"] = f[15].toInt();
+            }
+            if (f.size() >= 18 && !snap) {  // encryption state: whether the key is loaded, and whose key it is
+                a["keystatus"] = f[16];
+                a["encryptionroot"] = f[17];
             }
             rows.push_back({t.add(snap ? "snapshot" : "dataset", f[0], a), f[0], f[7], snap});
         }

@@ -15,6 +15,7 @@ struct GeomProvider {
 };
 struct GeomConsumer {
     QString providerRef, mode;
+    QMap<QString, QString> config;  // per-component state, e.g. a mirror member's State and Synchronized
 };
 struct GeomGeom {
     QString name;

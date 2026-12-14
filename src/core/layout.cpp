@@ -1,5 +1,6 @@
 #include "layout.h"
 
+#include <QJsonArray>
 #include <QSet>
 
 namespace storm {
@@ -95,6 +96,18 @@ QVector<Warning> topologyWarnings(const Topology &t)
             if (dataTypes.size() > 1)
                 w.push_back({n.id, "warning", QStringLiteral("Pool %1 mixes data vdev types (%2)")
                                                   .arg(n.name, QStringList(dataTypes.values()).join(", "))});
+        } else if (n.kind == "geom" && n.attrs.contains("components")) {
+            // A GEOM mirror, stripe or concat: its own state, and any member still being rebuilt.
+            const QString state = n.str("geom.state");
+            if (state == "DEGRADED")
+                w.push_back({n.id, "critical", QStringLiteral("%1 is degraded: a member is missing or out of date, so it has less redundancy than it should").arg(n.name)});
+            else if (!state.isEmpty() && state != "COMPLETE" && state != "UP")
+                w.push_back({n.id, "warning", QStringLiteral("%1 is in state %2").arg(n.name, state)});
+            for (const QJsonValue &c : n.attrs.value("components").toArray()) {
+                const QJsonObject member = c.toObject();
+                if (!member.value("synchronized").toString().isEmpty())
+                    w.push_back({n.id, "info", QStringLiteral("%1: %2 is being rebuilt, %3 done").arg(n.name, member.value("name").toString(), member.value("synchronized").toString())});
+            }
         } else if (n.kind == "fstab") {
             if (n.attrs.value("missing").toBool()) {
                 const QStringList opts = n.str("options").split(QLatin1Char(','));

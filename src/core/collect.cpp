@@ -94,6 +94,7 @@ RawInputs Collector::collect()
 {
     RawInputs in;
     in.privileged = geteuid() == 0;
+    in.fusefsLoaded = modfind("fusefs") >= 0;
     in.geomXml = readSysctl("kern.geom.confxml", in.errors);
     in.mounts = readMounts();
     in.capabilities = detectCapabilities();

@@ -621,7 +621,15 @@ private slots:
 
         // FAT.
         QCOMPARE(argvOf("format.msdosfs", "partition:ada1p1", {{"label", "EFISYS"}, {"fattype", "32"}}),
-                 QStringList({"newfs_msdos", "-F", "32", "-L", "EFISYS", "/dev/ada1p1"}));
+                 QStringList({"newfs_msdos", "-F", "32", "-c", "4", "-L", "EFISYS", "/dev/ada1p1"}));  // 260 MiB: 2 KiB clusters
+        {
+            RawInputs tiny = in;  // FAT32 cannot exist on 16 MiB
+            QVERIFY(tiny.geomXml.contains("<name>ada1p1</name><mediasize>272629760</mediasize>"));
+            tiny.geomXml.replace("<name>ada1p1</name><mediasize>272629760</mediasize>", "<name>ada1p1</name><mediasize>16777216</mediasize>");
+            const Plan small = makePlan(buildTopology(tiny), "format.msdosfs", "partition:ada1p1", {{"fattype", "32"}}, ctx());
+            QVERIFY(!small.executable() && small.blockers.join(QLatin1Char(' ')).contains("too small for FAT32"));
+            QVERIFY(makePlan(buildTopology(tiny), "format.msdosfs", "partition:ada1p1", {{"fattype", "auto"}}, ctx()).executable());
+        }
         QCOMPARE(argvOf("format.msdosfs", "partition:ada1p1", {}), QStringList({"newfs_msdos", "/dev/ada1p1"}));
         QVERIFY(argvOf("format.msdosfs", "partition:ada1p1", {{"label", "efisys"}})[0].contains("FAT labels"));
         QVERIFY(argvOf("format.msdosfs", "partition:ada1p1", {{"fattype", "64"}})[0].contains("Choose FAT12"));
@@ -747,22 +755,22 @@ private slots:
         QVERIFY(!makePlan(unknown, "mount", "partition:ada1p2", {{"mountpoint", "/mnt"}}, ctx()).warnings.filter("could not read").isEmpty());
 
         // Check, repair, resize.
-        Plan p = makePlan(t, "ext.check", "partition:ada1p2", {}, ctx());
+        Plan p = makePlan(t, "fs.check", "partition:ada1p2", {}, ctx());
         QVERIFY(p.executable());
         QCOMPARE(p.steps[0].argv, QStringList({"e2fsck", "-f", "-n", "/dev/ada1p2"}));
         QVERIFY(p.steps[0].okExits.isEmpty());
         QCOMPARE(p.danger, Danger::Routine);
-        p = makePlan(t, "ext.check", "partition:ada1p2", {{"mode", "repair safely"}}, ctx());
+        p = makePlan(t, "fs.check", "partition:ada1p2", {{"mode", "repair safely"}}, ctx());
         QCOMPARE(p.steps[0].argv, QStringList({"e2fsck", "-f", "-p", "/dev/ada1p2"}));
         QCOMPARE(p.steps[0].okExits, (QVector<int>{1, 2}));  // "errors were corrected" is success
         QCOMPARE(Plan::fromJson(p.toJson()).steps[0].okExits, (QVector<int>{1, 2}));
-        p = makePlan(t, "ext.check", "partition:ada1p2", {{"mode", "repair everything"}}, ctx());
+        p = makePlan(t, "fs.check", "partition:ada1p2", {{"mode", "repair everything"}}, ctx());
         QCOMPARE(p.steps[0].argv, QStringList({"e2fsck", "-f", "-y", "/dev/ada1p2"}));
         QCOMPARE(p.danger, Danger::Destructive);
         QCOMPARE(p.confirmToken, QString("ada1"));
-        QVERIFY(!makePlan(t, "ext.check", "partition:ada1p2", {{"mode", "-y"}}, ctx()).executable());
-        QVERIFY(!makePlan(t, "ext.check", "partition:da0s1", {}, ctx()).executable());  // FAT, not ext
-        QVERIFY(makePlan(with(good, true), "ext.check", "partition:ada1p2", {}, ctx()).blockers.join(' ').contains("Unmount /mnt first"));
+        QVERIFY(!makePlan(t, "fs.check", "partition:ada1p2", {{"mode", "-y"}}, ctx()).executable());
+        QVERIFY(!makePlan(t, "fs.check", "disk:ada4", {}, ctx()).executable());  // nothing there to check
+        QVERIFY(makePlan(with(good, true), "fs.check", "partition:ada1p2", {}, ctx()).blockers.join(' ').contains("Unmount /mnt first"));
 
         p = makePlan(t, "ext.resize", "partition:ada1p2", {}, ctx());
         QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
@@ -791,11 +799,118 @@ private slots:
         bare.capabilities = {QJsonObject{{"id", "fs.ext.tools"}, {"available", false}, {"detail", "Missing: mke2fs, e2fsck, resize2fs."}, {"hint", "pkg install e2fsprogs-core"}}};
         int disabled = 0;
         for (const Action &a : actionsFor(buildTopology(bare), "partition:ada1p2"))
-            if (a.op == "ext.check" || a.op == "ext.resize" || a.op == "format.ext") {
+            if (a.op == "fs.check" || a.op == "ext.resize" || a.op == "format.ext") {
                 QVERIFY2(!a.enabled && a.reason.contains("pkg install e2fsprogs-core"), qPrintable(a.op));
                 ++disabled;
             }
         QCOMPARE(disabled, 3);
+    }
+
+    void ntfsAndExfatGoThroughFuse()
+    {
+        auto with = [&](const QString &fs, bool fuseLoaded = false) {
+            RawInputs in = inputs();
+            in.fstyp.insert("ada1p2", fs);
+            in.fusefsLoaded = fuseLoaded;
+            return buildTopology(in);
+        };
+        // NTFS: the module is loaded as a visible step, then ntfs-3g does the mount.
+        Topology t = with("ntfs");
+        Plan p = makePlan(t, "mount", "partition:ada1p2", {{"mountpoint", "/mnt"}, {"readonly", true}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps.size(), 2);
+        QCOMPARE(p.steps[0].argv, QStringList({"kldload", "-n", "fusefs"}));
+        QCOMPARE(p.steps[1].argv, QStringList({"ntfs-3g", "-o", "ro", "/dev/ada1p2", "/mnt"}));
+        QVERIFY(!p.warnings.filter("FUSE program, not a kernel driver").isEmpty());
+        p = makePlan(with("ntfs", true), "mount", "partition:ada1p2", {{"mountpoint", "/mnt"}}, ctx());
+        QCOMPARE(p.steps.size(), 1);  // already loaded: no kldload step
+        QCOMPARE(p.steps[0].argv, QStringList({"ntfs-3g", "/dev/ada1p2", "/mnt"}));
+
+        p = makePlan(t, "fstab.add", "partition:ada1p2", {{"mountpoint", "/mnt"}, {"options", "rw,noatime"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].edit["line"].toString(), QString("/dev/ada1p2\t/mnt\tntfs\tmountprog=/usr/local/bin/ntfs-3g,late,rw,noatime\t0\t0"));
+        QVERIFY(!p.warnings.filter("kld_list+=fusefs").isEmpty());
+
+        t = with("exfat");
+        p = makePlan(t, "mount", "partition:ada1p2", {{"mountpoint", "/mnt"}}, ctx());
+        QCOMPARE(p.steps[1].argv, QStringList({"mount.exfat-fuse", "/dev/ada1p2", "/mnt"}));
+        p = makePlan(t, "fstab.add", "partition:ada1p2", {{"mountpoint", "/mnt"}, {"options", "late,ro"}}, ctx());
+        QCOMPARE(p.steps[0].edit["line"].toString(), QString("/dev/ada1p2\t/mnt\texfat\tmountprog=/usr/local/sbin/mount.exfat-fuse,late,ro\t0\t0"));
+
+        // A FUSE mount is reported by the kernel as fusefs.<helper>; the device is still shown as NTFS.
+        RawInputs mounted = inputs();
+        mounted.mounts.push_back({"/dev/ada1p2", "/mnt", "fusefs.ntfs", {"rw"}, 1, 1, 0});
+        QCOMPARE(contentOf(buildTopology(mounted), "partition:ada1p2"), QString("ntfs"));
+
+        // Without ntfs-3g, mounting is offered disabled with the package to install.
+        RawInputs bare = inputs();
+        bare.fstyp.insert("ada1p2", "ntfs");
+        bare.capabilities = {QJsonObject{{"id", "fs.ntfs"}, {"available", false}, {"detail", "Missing: ntfs-3g, mkntfs, ntfsfix."}, {"hint", "pkg install fusefs-ntfs"}}};
+        const Topology bt = buildTopology(bare);
+        int checked = 0;
+        for (const Action &a : actionsFor(bt, "partition:ada1p2"))
+            if (a.op == "mount" || a.op == "fstab.add" || a.op == "format.ntfs" || a.op == "fs.check") {
+                QVERIFY2(!a.enabled && a.reason.contains("pkg install fusefs-ntfs"), qPrintable(a.op + ": " + a.reason));
+                ++checked;
+            }
+        QCOMPARE(checked, 4);
+        QVERIFY(!makePlan(bt, "mount", "partition:ada1p2", {{"mountpoint", "/mnt"}}, ctx()).executable());
+
+        // Creating.
+        const Topology base = buildTopology(inputs());
+        p = makePlan(base, "format.ntfs", "partition:da0s1", {{"label", "data"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"mkntfs", "-F", "-Q", "-L", "data", "/dev/da0s1"}));
+        QCOMPARE(p.danger, Danger::Destructive);
+        p = makePlan(base, "format.ntfs", "partition:da0s1", {{"quick", false}}, ctx());
+        QCOMPARE(p.steps[0].argv, QStringList({"mkntfs", "-F", "/dev/da0s1"}));
+        QVERIFY(!p.warnings.filter("takes a long time").isEmpty());
+        p = makePlan(base, "format.ntfs", "partition:da0s1", {{"label", "data"}, {"mountpoint", "/media/stick"}, {"fstab", true}}, ctx());
+        QCOMPARE(p.steps.size(), 4);  // format, load FUSE, mount, fstab
+        QCOMPARE(p.steps[2].argv, QStringList({"ntfs-3g", "/dev/da0s1", "/media/stick"}));
+        QCOMPARE(p.steps[3].edit["line"].toString(), QString("/dev/ntfs/data\t/media/stick\tntfs\tmountprog=/usr/local/bin/ntfs-3g,late,rw\t0\t0"));
+        QVERIFY(!makePlan(base, "format.ntfs", "partition:da0s1", {{"label", "my disk"}}, ctx()).executable());
+
+        p = makePlan(base, "format.exfat", "partition:da0s1", {{"label", "CARD"}, {"mountpoint", "/media/stick"}, {"fstab", true}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"mkexfatfs", "-n", "CARD", "/dev/da0s1"}));
+        // exFAT labels get no /dev node on FreeBSD, so fstab falls back to the raw name and says so.
+        QVERIFY(p.steps.last().edit["line"].toString().startsWith("/dev/da0s1\t/media/stick\texfat\tmountprog="));
+        QVERIFY(!p.warnings.filter("raw device name").isEmpty());
+        QVERIFY(!makePlan(base, "format.exfat", "partition:da0s1", {{"label", "sixteen-chars-xx"}}, ctx()).executable());
+    }
+
+    void checkAndRepairEveryFilesystem()
+    {
+        auto argv = [&](const QString &fs, const QString &mode) {
+            RawInputs in = inputs();
+            in.fstyp.insert("ada1p2", fs);
+            const Plan p = makePlan(buildTopology(in), "fs.check", "partition:ada1p2", {{"mode", mode}}, ctx());
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps[0].argv;
+        };
+        QCOMPARE(argv("ufs", "check only"), QStringList({"fsck_ffs", "-n", "/dev/ada1p2"}));
+        QCOMPARE(argv("ufs", "repair safely"), QStringList({"fsck_ffs", "-f", "-p", "/dev/ada1p2"}));
+        QCOMPARE(argv("ufs", "repair everything"), QStringList({"fsck_ffs", "-f", "-y", "/dev/ada1p2"}));
+        QCOMPARE(argv("msdosfs", "check only"), QStringList({"fsck_msdosfs", "-n", "/dev/ada1p2"}));
+        QCOMPARE(argv("msdosfs", "repair everything"), QStringList({"fsck_msdosfs", "-y", "/dev/ada1p2"}));
+        QCOMPARE(argv("exfat", "check only"), QStringList({"exfatfsck", "-n", "/dev/ada1p2"}));
+        QCOMPARE(argv("exfat", "repair safely"), QStringList({"exfatfsck", "-p", "/dev/ada1p2"}));
+        QCOMPARE(argv("ntfs", "check only"), QStringList({"ntfsfix", "-n", "/dev/ada1p2"}));
+        QCOMPARE(argv("ntfs", "repair safely"), QStringList({"ntfsfix", "/dev/ada1p2"}));
+        // ntfsfix has no "fix everything" mode, and STORM does not pretend it does.
+        QVERIFY(argv("ntfs", "repair everything")[0].contains("not available for NTFS"));
+        QVERIFY(argv("ufs", "--help")[0].contains("BLOCKED"));
+        QVERIFY(argv("hammer", "check only")[0].contains("no filesystem STORM can check"));
+
+        RawInputs in = inputs();
+        in.fstyp.insert("ada1p2", "ntfs");
+        const Topology t = buildTopology(in);
+        for (const Action &a : actionsFor(t, "partition:ada1p2"))
+            if (a.op == "fs.check")
+                QCOMPARE(a.params[0].choices, QStringList({"check only", "repair safely"}));
+        QVERIFY(!makePlan(t, "fs.check", "partition:ada1p2", {{"mode", "repair safely"}}, ctx()).warnings.filter("not chkdsk").isEmpty());
+        // The mounted FAT partition cannot be checked until it is unmounted.
+        QVERIFY(makePlan(t, "fs.check", "partition:ada0p1", {}, ctx()).blockers.join(' ').contains("Unmount /boot/efi first"));
     }
 
     void acceptedExitCodes()

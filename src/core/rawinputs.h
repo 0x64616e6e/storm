@@ -35,6 +35,7 @@ struct RawInputs {
     QVector<QPair<QString, QString>> backups;  // saved partition tables: file name, contents
     QJsonArray capabilities;              // detectCapabilities(); empty in tests means "assume present"
     bool privileged = false;
+    bool fusefsLoaded = false;            // the FUSE kernel module is present
     QStringList errors;
 };
 

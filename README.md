@@ -85,11 +85,12 @@ detection, warnings.
 Operations: mount, unmount, add and remove /etc/fstab entries, ZFS snapshot
 (optionally recursive), start a scrub, and partition tables: create (GPT, MBR,
 BSD), destroy, save, restore a saved one, repair a corrupt one; partitions:
-add in free space, delete, resize, change type or label; format as UFS, FAT or
-ext2/3/4
-(optionally mounting and adding to fstab in the same plan); check, repair and
-resize ext filesystems; swap on and off.
-NTFS and exFAT,
+add in free space, delete, resize, change type or label; format as UFS, FAT,
+ext2/3/4, NTFS or exFAT
+(optionally mounting and adding to fstab in the same plan); mount NTFS and
+exFAT through FUSE; check and repair all five; resize ext filesystems;
+swap on and off.
+Growing UFS,
 installing boot code and the remaining destructive operations are not implemented
 yet.
 

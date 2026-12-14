@@ -93,6 +93,11 @@ void formatActions(const Topology &t, const Node &n, QVector<Action> &out);
 
 inline QString inUseReasonFor(const Topology &t, const Node &n) { return inUseReasons(t, n).value(0); }
 
+// plan_boot.cpp
+void planBootcode(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
+void planPartitionAttribute(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
+void bootActions(const Topology &t, const Node &n, QVector<Action> &out);
+
 // plan_device.cpp
 void planCamRescan(Plan &p);
 void planCamReprobe(const Node &n, Plan &p);

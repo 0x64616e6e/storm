@@ -116,10 +116,31 @@ QVector<Warning> topologyWarnings(const Topology &t)
             const QString state = n.attrs.value("table").toObject().value("state").toString();
             if (!state.isEmpty() && state != "OK")
                 w.push_back({n.id, "critical", QStringLiteral("Partition table on %1 is %2").arg(n.name, state)});
-            for (const Region &r : partitionLayout(t, n.id).regions)
+            const Layout layout = partitionLayout(t, n.id);
+            for (const Region &r : layout.regions)
                 if (!r.free && !r.aligned)
                     w.push_back({r.nodeId, "info", QStringLiteral("%1 does not start on a 4 KiB boundary (sector %2)")
                                                        .arg(t.node(r.nodeId)->name).arg(r.start)});
+            // Entries that overlap or run past the end of the device. The kernel normally refuses
+            // such a table, so seeing one means something is badly wrong.
+            const qint64 deviceSectors = n.num("size") / layout.sectorSize;
+            qint64 previousEnd = -1;
+            QString previous;
+            for (const Region &r : layout.regions) {
+                if (r.free)
+                    continue;
+                const QString name = t.node(r.nodeId)->name;
+                if (r.start <= previousEnd)
+                    w.push_back({r.nodeId, "critical", QStringLiteral("%1 overlaps %2 (sectors %3 to %4)")
+                                                           .arg(name, previous).arg(r.start).arg(qMin(r.end, previousEnd))});
+                if (deviceSectors > 0 && r.end >= deviceSectors)
+                    w.push_back({r.nodeId, "critical", QStringLiteral("%1 extends past the end of %2 (ends at sector %3, device has %4)")
+                                                           .arg(name, n.name).arg(r.end).arg(deviceSectors)});
+                if (r.end > previousEnd) {
+                    previousEnd = r.end;
+                    previous = name;
+                }
+            }
         }
     }
     return w;

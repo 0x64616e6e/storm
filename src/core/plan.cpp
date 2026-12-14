@@ -147,6 +147,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         maintenanceActions(t, *n, out);
         trimActions(t, *n, out);
         deviceActions(t, *n, out);
+        bootActions(t, *n, out);
         const QStringList entries = fstabOf(t, nodeId);
         const QString content = contentOf(t, nodeId);
         if (entries.isEmpty() && (!content.isEmpty() || !n->attrs.value("table").isObject())) {
@@ -217,6 +218,8 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "fs.check") planFsCheck(t, *n, params, p);
     else if (op == "fs.label") planFsLabel(t, *n, params, p);
     else if (op == "ufs.grow") planUfsGrow(t, *n, p);
+    else if (op == "gpart.bootcode") planBootcode(t, *n, params, p);
+    else if (op == "gpart.attribute") planPartitionAttribute(t, *n, params, p);
     else if (op == "cam.rescan") planCamRescan(p);
     else if (op == "cam.reprobe") planCamReprobe(*n, p);
     else if (op == "disk.standby") planDiskStandby(t, *n, p);

@@ -19,7 +19,9 @@ static QMap<QString, QString> readConfig(QXmlStreamReader &x)
     QMap<QString, QString> m;
     while (x.readNextStartElement()) {
         const QString k = x.name().toString();
-        m.insert(k, x.readElementText(QXmlStreamReader::IncludeChildElements).trimmed());
+        // A key can repeat (a partition can carry several <attrib> elements); keep them all.
+        const QString v = x.readElementText(QXmlStreamReader::IncludeChildElements).trimmed();
+        m.insert(k, m.contains(k) && !m.value(k).isEmpty() ? m.value(k) + ',' + v : v);
     }
     return m;
 }

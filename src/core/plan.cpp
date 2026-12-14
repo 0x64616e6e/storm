@@ -184,6 +184,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         out.push_back({"zpool.scrub", nodeId, "Start scrub", why.isEmpty(), why, {}});
     }
     poolActions(t, nodeId, out);
+    vdevActions(t, nodeId, out);
     return out;
 }
 
@@ -208,6 +209,7 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "unmount" || op == "unmount.tree" || op == "unmount.force") planUnmount(t, *n, op, ctx, p);
     else if (op == "zfs.snapshot") planSnapshot(t, *n, params, p);
     else if (op == "zpool.scrub") planScrub(*n, p);
+    else if (op.startsWith("vdev.")) planVdev(t, *n, op, params, p);
     else if (op == "zpool.export") planPoolExport(t, *n, ctx, p);
     else if (op == "zpool.destroy") planPoolDestroy(t, *n, ctx, p);
     else if (op == "zpool.rename") planPoolRename(t, *n, params, ctx, p);

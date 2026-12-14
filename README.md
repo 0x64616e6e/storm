@@ -82,8 +82,9 @@ detection, warnings.
 
 Operations: mount, unmount, add and remove /etc/fstab entries, ZFS snapshot
 (optionally recursive), start a scrub, and partition tables: create (GPT, MBR,
-BSD), destroy, save, restore a saved one, repair a corrupt one. Formatting,
-creating partitions and the other destructive operations are not implemented
+BSD), destroy, save, restore a saved one, repair a corrupt one; partitions:
+add in free space, delete, resize, change type or label. Formatting,
+installing boot code and the remaining destructive operations are not implemented
 yet.
 
 ## License

@@ -43,7 +43,8 @@ private:
     void renderPlan();
     void showJobs();
     void showWarnings();
-    void startAction(const storm::Action &a);
+    void startAction(const storm::Action &a, const QJsonObject &preset = {});
+    QString tableOwner_;
 
     Backend *b_;
     QString current_;

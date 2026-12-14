@@ -30,8 +30,8 @@ QString consumer(const QString &ref)
 QString part(const QString &id, const QString &name, qint64 start, qint64 end, const QString &type, const QString &label)
 {
     return provider(id, name, (end - start + 1) * 512,
-                    QStringLiteral("<start>%1</start><end>%2</end><index>1</index><type>%3</type><label>%4</label>"
-                                   "<rawuuid>uuid-%5</rawuuid>").arg(start).arg(end).arg(type, label, name));
+                    QStringLiteral("<start>%1</start><end>%2</end><index>%6</index><type>%3</type><label>%4</label>"
+                                   "<rawuuid>uuid-%5</rawuuid>").arg(start).arg(end).arg(type, label, name).arg(name.right(1)));
 }
 
 // Two GPT disks (EFI + swap + ZFS mirror halves), a gmirror of two more disks
@@ -461,6 +461,116 @@ private slots:
         QVERIFY(p.executable());
         QCOMPARE(p.steps[0].argv, QStringList({"gpart", "recover", "da0"}));
         QCOMPARE(p.danger, Danger::Caution);
+    }
+
+    void addPartitionInFreeSpace()
+    {
+        const Topology t = buildTopology(inputs());
+        Action add;
+        for (const Action &a : actionsFor(t, "disk:ada0"))
+            if (a.op == "gpart.add")
+                add = a;
+        QVERIFY(add.enabled);
+        // ada0 has one gap, between p2 and p3.
+        QCOMPARE(add.params[0].choices.size(), 1);
+        const QString region = add.params[0].choices.first();
+        QVERIFY2(region.startsWith("4726824 "), qPrintable(region));
+        QCOMPARE(add.params.last().name, QString("label"));  // GPT
+
+        // Whole region: start moves up to the next 1 MiB boundary, size is a multiple of 4 KiB.
+        Plan p = makePlan(t, "gpart.add", "disk:ada0", {{"region", region}, {"type", "freebsd-ufs"}, {"label", "data"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Caution);
+        QVERIFY(p.confirmToken.isEmpty());  // nothing existing is destroyed
+        QCOMPARE(p.steps.size(), 2);
+        QCOMPARE(p.steps[0].capture, QString("gpart-backup-ada0"));
+        QCOMPARE(p.steps[1].argv, QStringList({"gpart", "add", "-t", "freebsd-ufs", "-b", "4728832", "-s", "3659776", "-l", "data", "ada0"}));
+        QCOMPARE(4728832 % 2048, 0);
+        QCOMPARE(4728832 + 3659776 - 1, 8388607);  // ends exactly where the gap ends
+        QVERIFY(!p.steps[1].cancelSafe);
+
+        p = makePlan(t, "gpart.add", "disk:ada0", {{"region", region}, {"type", "freebsd-swap"}, {"size", "1G"}}, ctx());
+        QCOMPARE(p.steps[1].argv, QStringList({"gpart", "add", "-t", "freebsd-swap", "-b", "4728832", "-s", "2097152", "ada0"}));
+        QCOMPARE(makePlan(t, "gpart.add", "disk:ada0", {{"region", region}, {"type", "efi"}, {"size", "1.5 gib"}}, ctx()).steps[1].argv[7], QString("3145728"));
+
+        auto why = [&](QJsonObject params) {
+            if (!params.contains("region")) params["region"] = region;
+            if (!params.contains("type")) params["type"] = "freebsd-ufs";
+            const Plan q = makePlan(t, "gpart.add", "disk:ada0", params, ctx());
+            return q.steps.isEmpty() ? q.blockers.join(' ') : QString("<executable>");
+        };
+        QVERIFY(why({{"size", "5G"}}).contains("at most"));
+        QVERIFY(why({{"size", "lots"}}).contains("number with a unit"));
+        QVERIFY(why({{"size", "100"}}).contains("number with a unit"));
+        QVERIFY(why({{"size", "-1G"}}).contains("number with a unit"));
+        QVERIFY(why({{"type", "freebsd"}}).contains("not a partition type"));  // an MBR type
+        QVERIFY(why({{"type", "freebsd-ufs -F"}}).contains("not a partition type"));
+        QVERIFY(why({{"label", "has space"}}).contains("Labels may contain"));
+        QVERIFY(why({{"label", "efi-ada0"}}).contains("already in use"));
+        QVERIFY(why({{"region", "40 — somewhere else"}}).contains("no longer exists"));
+        QVERIFY(why({{"region", ""}}).contains("no longer exists"));
+
+        // A full table offers the action disabled, with the reason.
+        for (const Action &a : actionsFor(t, "disk:da0"))
+            if (a.op == "gpart.add")
+                QVERIFY(!a.enabled && a.reason.contains("no free space"));
+        QVERIFY(!makePlan(t, "gpart.add", "disk:ada4", {{"region", region}, {"type", "freebsd-ufs"}}, ctx()).executable());  // no table
+    }
+
+    void deleteResizeAndRelabelPartitions()
+    {
+        const Topology t = buildTopology(inputs());
+
+        // Delete: destructive, typed confirmation, blocked while in use.
+        Plan p = makePlan(t, "gpart.delete", "partition:da0s1", {}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("B123"));
+        QCOMPARE(p.steps[0].capture, QString("gpart-backup-da0"));
+        QCOMPARE(p.steps[1].argv, QStringList({"gpart", "delete", "-i", "1", "da0"}));
+        QCOMPARE(makePlan(t, "gpart.delete", "partition:ada1p2", {}, ctx()).steps[1].argv, QStringList({"gpart", "delete", "-i", "2", "ada1"}));
+        QVERIFY(makePlan(t, "gpart.delete", "partition:ada0p1", {}, ctx()).blockers.join(' ').contains("Unmount /boot/efi"));
+        QVERIFY(makePlan(t, "gpart.delete", "partition:ada0p3", {}, ctx()).blockers.join(' ').contains("ZFS pool 'tank'"));
+        QVERIFY(!makePlan(t, "gpart.delete", "disk:ada0", {}, ctx()).executable());
+
+        // Grow into the gap after p2: allowed while in use, no typed confirmation, start does not move.
+        p = makePlan(t, "gpart.resize", "partition:ada0p2", {}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Caution);
+        QCOMPARE(p.steps[1].argv, QStringList({"gpart", "resize", "-i", "2", "-s", "7856088", "ada0"}));
+        QCOMPARE(532520 + 7856088, 8388608);  // up to, not into, p3
+        QVERIFY(!p.warnings.filter("growfs").isEmpty());
+        QVERIFY(makePlan(t, "gpart.resize", "partition:ada0p2", {{"size", "100G"}}, ctx()).blockers.join(' ').contains("at most"));
+        QVERIFY(makePlan(t, "gpart.resize", "partition:ada0p3", {}, ctx()).blockers.join(' ').contains("no free space directly after"));
+        QVERIFY(makePlan(t, "gpart.resize", "partition:ada0p2", {{"size", "big"}}, ctx()).blockers.join(' ').contains("number with a unit"));
+
+        // Shrinking destroys what lies beyond the new end: destructive, and refused while in use.
+        p = makePlan(t, "gpart.resize", "partition:ada1p2", {{"size", "1G"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("ada1"));
+        QCOMPARE(p.steps[1].argv, QStringList({"gpart", "resize", "-i", "2", "-s", "2097152", "ada1"}));
+        QVERIFY(makePlan(t, "gpart.resize", "partition:ada0p2", {{"size", "1G"}}, ctx()).blockers.join(' ').contains("Turn off swap"));
+
+        // Type and label.
+        p = makePlan(t, "gpart.modify", "partition:ada1p1", {{"type", "efi"}, {"label", "boot1"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[1].argv, QStringList({"gpart", "modify", "-i", "1", "-l", "boot1", "ada1"}));  // type unchanged, so not passed
+        p = makePlan(t, "gpart.modify", "partition:ada1p2", {{"type", "freebsd-ufs"}}, ctx());
+        QCOMPARE(p.steps[1].argv, QStringList({"gpart", "modify", "-i", "2", "-t", "freebsd-ufs", "ada1"}));
+        QVERIFY(!p.warnings.filter("does not convert").isEmpty());
+        QVERIFY(makePlan(t, "gpart.modify", "partition:ada1p1", {{"type", "efi"}, {"label", "efi-ada1"}}, ctx()).blockers.join(' ').contains("Nothing would change"));
+        // /boot/efi and fstab use /dev/gpt/efi-ada0: relabelling would cut them off.
+        const QString used = makePlan(t, "gpart.modify", "partition:ada0p1", {{"label", "other"}}, ctx()).blockers.join(' ');
+        QVERIFY2(used.contains("/dev/gpt/efi-ada0") && used.contains("/boot/efi"), qPrintable(used));
+        QVERIFY(makePlan(t, "gpart.modify", "partition:da0s1", {{"label", "x"}}, ctx()).blockers.join(' ').contains("Only GPT"));
+        QVERIFY(makePlan(t, "gpart.modify", "partition:ada1p1", {{"label", "a;b"}}, ctx()).blockers.join(' ').contains("Labels may contain"));
+
+        QStringList ops;
+        for (const Action &a : actionsFor(t, "partition:ada0p1"))
+            ops << a.op + (a.enabled ? "" : "!");
+        for (const char *op : {"gpart.delete!", "gpart.resize", "gpart.modify"})
+            QVERIFY2(ops.contains(op), op);
     }
 
     void partitionTableBackupAndRestore()

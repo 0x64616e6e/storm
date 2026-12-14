@@ -113,9 +113,14 @@ void PartitionMap::paintEvent(QPaintEvent *)
 
 void PartitionMap::mousePressEvent(QMouseEvent *e)
 {
-    for (const Cell &c : cells_)
-        if (c.rect.contains(e->position()) && !c.region.free)
+    for (const Cell &c : cells_) {
+        if (!c.rect.contains(e->position()))
+            continue;
+        if (c.region.free)
+            emit freeSpaceActivated(c.region.start);
+        else
             emit regionActivated(c.region.nodeId);
+    }
 }
 
 bool PartitionMap::event(QEvent *e)

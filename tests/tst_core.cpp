@@ -1476,6 +1476,68 @@ private slots:
         QVERIFY(!makePlan(t, "zfs.rollback", "dataset:tank/home", {}, c).executable());
     }
 
+    void geomLabels()
+    {
+        RawInputs in = inputs();
+        in.labelKinds = {{"gpt", true}, {"ufs", true}, {"gptid", false}, {"disk_ident", false}};
+        // Make ada1p2 a plain GPT partition with nothing recognisable on it.
+        in.geomXml.replace("<type>freebsd-swap</type><label></label><rawuuid>uuid-ada1p2</rawuuid>", "<type>linux-data</type><label></label><rawuuid>uuid-ada1p2</rawuuid>");
+        const Topology t = buildTopology(in);
+        QCOMPARE(t.node("meta:discovery")->str("labelsShown"), QString("gpt, ufs"));
+        QCOMPARE(t.node("meta:discovery")->str("labelsHidden"), QString("disk_ident, gptid"));
+        auto argv = [](const Topology &topo, const QString &op, const QString &node, const QString &name = {}) {
+            const Plan p = makePlan(topo, op, node, {{"name", name}}, PlanContext());
+            QStringList all;
+            for (const Step &s : p.steps)
+                all << s.argv.join(' ');
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : all;
+        };
+
+        // A blank whole disk can be labelled; the plan says to use the label from then on.
+        Plan p = makePlan(t, "glabel.label", "disk:ada4", {{"name", "backup"}}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"glabel", "label", "backup", "ada4"}));
+        QVERIFY(!p.warnings.filter("use /dev/label/backup and not /dev/ada4").isEmpty());
+        for (const char *bad : {"", "sixteen-chars-xx", "two words", "a/b", "-v"})
+            QVERIFY2(argv(t, "glabel.label", "disk:ada4", bad)[0].contains("BLOCKED"), bad);
+        // The last sector is not free on a disk with a partition table, nor on a device already holding a filesystem.
+        QVERIFY(argv(t, "glabel.label", "disk:ada0", "x")[0].contains("backup copy in the last sector"));
+        QVERIFY(argv(t, "glabel.label", "partition:da0s1", "x")[0].contains("already contains msdosfs"));
+        QVERIFY(argv(t, "glabel.label", "label:gpt/efi-ada0", "x")[0].contains("Choose a disk, a partition"));
+        // On a GPT partition it works, but the table's own label is the better tool.
+        p = makePlan(t, "glabel.label", "partition:ada1p2", {{"name", "data"}}, PlanContext());
+        QVERIFY(p.executable() && !p.warnings.filter("already has room for a label in the partition table").isEmpty());
+
+        // An existing glabel label on the stick's partition.
+        RawInputs labelled = in;
+        labelled.geomXml.replace("msdosfs/STICK", "label/stick");
+        Topology lt = buildTopology(labelled);
+        QCOMPARE(argv(lt, "glabel.remove", "label:label/stick"), QStringList({"glabel stop stick", "glabel clear da0s1"}));
+        QCOMPARE(argv(lt, "glabel.rename", "label:label/stick", "usb"), QStringList({"glabel stop stick", "glabel clear da0s1", "glabel label usb da0s1"}));
+        QVERIFY(argv(lt, "glabel.rename", "label:label/stick", "stick")[0].contains("already the label"));
+        QVERIFY(argv(lt, "glabel.label", "disk:ada4", "stick")[0].contains("already in use"));
+        QVERIFY(argv(lt, "glabel.label", "partition:da0s1", "second")[0].contains("already has the label stick"));
+        QVERIFY(argv(lt, "glabel.remove", "label:gpt/efi-ada0")[0].contains("Not a label made with glabel"));
+
+        // Mounted through the label, or named by it in fstab: it stays.
+        labelled.mounts.push_back({"/dev/label/stick", "/mnt", "msdosfs", {"rw"}, 1, 1, 0});
+        QVERIFY(argv(buildTopology(labelled), "glabel.remove", "label:label/stick")[0].contains("Unmount /mnt first"));
+        labelled.mounts.removeLast();
+        labelled.fstab += "/dev/label/stick\t/media/stick\tmsdosfs\trw,noauto\t0\t0\n";
+        QVERIFY(argv(buildTopology(labelled), "glabel.rename", "label:label/stick", "usb")[0].contains("/etc/fstab refers to /dev/label/stick"));
+
+        QStringList ops;
+        for (const Action &a : actionsFor(lt, "label:label/stick"))
+            if (a.op.startsWith("glabel."))
+                ops << a.op;
+        QCOMPARE(ops, QStringList({"glabel.rename", "glabel.remove"}));
+        for (const Action &a : actionsFor(t, "disk:ada4"))
+            if (a.op == "glabel.label")
+                QVERIFY(a.enabled && a.advanced);
+        for (const Action &a : actionsFor(t, "label:gpt/efi-ada0"))
+            QVERIFY(!a.op.startsWith("glabel."));
+    }
+
     void datasetProperties()
     {
         const Topology t = buildTopology(inputs());

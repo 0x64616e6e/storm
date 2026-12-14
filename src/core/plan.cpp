@@ -149,6 +149,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         trimActions(t, *n, out);
         deviceActions(t, *n, out);
         bootActions(t, *n, out);
+        glabelActions(t, *n, out);
         const QStringList entries = fstabOf(t, nodeId);
         const QString content = contentOf(t, nodeId);
         if (entries.isEmpty() && (!content.isEmpty() || !n->attrs.value("table").isObject())) {
@@ -221,6 +222,7 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "zfs.set" || op == "zfs.inherit") planDatasetProperty(t, *n, op, params, ctx, p);
     else if (op == "zfs.promote") planDatasetPromote(t, *n, p);
     else if (op == "zfs.destroy") planDatasetDestroy(t, *n, ctx, p);
+    else if (op.startsWith("glabel.")) planGlabel(t, *n, op, params, p);
     else if (op.startsWith("vdev.")) planVdev(t, *n, op, params, p);
     else if (op.startsWith("zpool.scrub.") || op.startsWith("zpool.trim") || op == "zpool.set" || op == "zpool.upgrade")
         planPoolMaintenance(t, *n, op, params, p);

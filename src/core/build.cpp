@@ -697,6 +697,13 @@ Topology buildTopology(const RawInputs &in)
     b.content();
     b.t.setAttr(b.t.add("meta", "discovery"), "privileged", in.privileged);
     b.t.setAttr("meta:discovery", "fusefs", in.fusefsLoaded);
+    QStringList on, off;
+    for (auto i = in.labelKinds.begin(); i != in.labelKinds.end(); ++i)
+        (i.value() ? on : off) << i.key();
+    if (!in.labelKinds.isEmpty()) {
+        b.t.setAttr("meta:discovery", "labelsShown", on.join(", "));
+        b.t.setAttr("meta:discovery", "labelsHidden", off.join(", "));
+    }
     if (!in.errors.isEmpty())
         b.t.setAttr("meta:discovery", "errors", in.errors.join("\n"));
     return b.t;

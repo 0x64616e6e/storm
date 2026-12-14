@@ -5,6 +5,7 @@
 #include <QByteArray>
 #include <QHash>
 #include <QJsonArray>
+#include <QMap>
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
@@ -38,6 +39,7 @@ struct RawInputs {
     QJsonArray capabilities;              // detectCapabilities(); empty in tests means "assume present"
     bool privileged = false;
     bool fusefsLoaded = false;            // the FUSE kernel module is present
+    QMap<QString, bool> labelKinds;       // kern.geom.label.<kind>.enable
     QHash<QString, QString> deleteMethod; // disk name -> kern.cam.<driver>.<unit>.delete_method
     QStringList errors;
 };

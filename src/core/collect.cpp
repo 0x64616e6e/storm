@@ -97,6 +97,13 @@ RawInputs Collector::collect()
     RawInputs in;
     in.privileged = geteuid() == 0;
     in.fusefsLoaded = modfind("fusefs") >= 0;
+    // Which kinds of label the kernel turns into /dev nodes is a set of tunables.
+    for (const char *kind : {"gpt", "gptid", "ufs", "ufsid", "msdosfs", "ext2fs", "ntfs", "iso9660", "disk_ident", "swaplinux"}) {
+        int on = 0;
+        size_t len = sizeof(on);
+        if (sysctlbyname(QByteArray("kern.geom.label.") + kind + ".enable", &on, &len, nullptr, 0) == 0)
+            in.labelKinds.insert(kind, on != 0);
+    }
     in.geomXml = readSysctl("kern.geom.confxml", in.errors);
     in.mounts = readMounts();
     in.capabilities = detectCapabilities();

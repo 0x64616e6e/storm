@@ -188,6 +188,8 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
     }
     poolActions(t, nodeId, out);
     vdevActions(t, nodeId, out);
+    if (n->kind == "snapshot")
+        snapshotActions(t, *n, out);
     return out;
 }
 
@@ -213,6 +215,8 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "zfs.snapshot") planSnapshot(t, *n, params, p);
     else if (op == "zpool.scrub") planScrub(*n, p);
     else if (op == "zfs.create" || op == "zfs.create.volume") planDatasetCreate(t, *n, op, params, p);
+    else if (op == "zfs.rollback" || op == "zfs.clone" || op == "zfs.hold" || op == "zfs.release" || op == "zfs.snapshot.destroy")
+        planSnapshot(t, *n, op, params, ctx, p);
     else if (op == "zfs.rename") planDatasetRename(t, *n, params, ctx, p);
     else if (op == "zfs.set" || op == "zfs.inherit") planDatasetProperty(t, *n, op, params, ctx, p);
     else if (op == "zfs.promote") planDatasetPromote(t, *n, p);

@@ -117,6 +117,17 @@ void useSystemChecks(PlanContext &ctx)
     ctx.dirExists = [](const QString &path) { return QFileInfo(path).isDir(); };
     ctx.holders = [](const QString &mountPoint) { return mountHolders(mountPoint); };
     ctx.holdersComplete = geteuid() == 0;
+    // ZFS can say what a destroy would free without doing it. The specification is one the
+    // planner built from names in the topology; it is still passed as a single argument.
+    ctx.snapshotReclaim = [](const QString &spec) -> qint64 {
+        const RunResult r = runCommand({"zfs", "destroy", "-n", "-v", "-p", spec}, 20000);
+        if (!r.ok())
+            return -1;
+        for (const QString &line : QString::fromUtf8(r.out).split('\n'))
+            if (line.startsWith("reclaim\t"))
+                return line.section('\t', 1, 1).toLongLong();
+        return -1;
+    };
 }
 
 }  // namespace storm

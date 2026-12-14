@@ -1276,6 +1276,103 @@ private slots:
         QCOMPARE(ops, QStringList({"zpool.export", "zpool.rename", "zpool.destroy(advanced)"}));
     }
 
+    void datasets()
+    {
+        const RawInputs in = inputs();
+        const Topology t = buildTopology(in);
+        PlanContext c = ctx();
+        QStringList busy;
+        c.holders = [&](const QString &mp) { return mp == "/tank/home/alice" ? busy : QStringList(); };
+        auto argv = [&](const Topology &topo, const QString &op, const QString &ds, const QJsonObject &params = {}) {
+            const Plan p = makePlan(topo, op, "dataset:" + ds, params, c);
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps[0].argv;
+        };
+
+        // Create a filesystem: only the options that were asked for are passed.
+        Plan p = makePlan(t, "zfs.create", "dataset:tank/home", {{"name", "bob"}}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "create", "tank/home/bob"}));
+        QVERIFY(!p.changes.filter("Mount it at /tank/home/bob").isEmpty());
+        QCOMPARE(argv(t, "zfs.create", "tank/home", {{"name", "bob"}, {"compression", "zstd"}, {"mountpoint", "/srv/bob"}, {"quota", "50G"}}),
+                 QStringList({"zfs", "create", "-o", "compression=zstd", "-o", "mountpoint=/srv/bob", "-o", "quota=53687091200", "tank/home/bob"}));
+        QCOMPARE(argv(t, "zfs.create", "tank", {{"name", "data"}}), QStringList({"zfs", "create", "tank/data"}));
+        QVERIFY(argv(t, "zfs.create", "tank/home", {{"name", "alice"}})[0].contains("already exists"));
+        for (const char *bad : {"", "a/b", "x@y", "-r", "a b", "bob;id"})
+            QVERIFY2(argv(t, "zfs.create", "tank/home", {{"name", bad}})[0].contains("BLOCKED"), bad);
+        QVERIFY(argv(t, "zfs.create", "tank/home", {{"name", "bob"}, {"compression", "brotli"}})[0].contains("Compression can be"));
+        QVERIFY(argv(t, "zfs.create", "tank/home", {{"name", "bob"}, {"mountpoint", "/tank"}})[0].contains("already mounted at /tank"));
+        QVERIFY(argv(t, "zfs.create", "tank/home", {{"name", "bob"}, {"mountpoint", "relative"}})[0].contains("absolute path"));
+        QVERIFY(argv(t, "zfs.create", "tank/home", {{"name", "bob"}, {"quota", "lots"}})[0].contains("quota"));
+        QVERIFY(!makePlan(t, "zfs.create", "snapshot:tank/home@monday", {{"name", "x"}}, c).executable());
+
+        // Volumes: a fixed size reserves the space, so it has to be there; sparse does not.
+        QVERIFY(argv(t, "zfs.create.volume", "tank/home", {{"name", "vol"}, {"size", "20G"}})[0].contains("Make the volume smaller, or sparse"));
+        p = makePlan(t, "zfs.create.volume", "dataset:tank/home", {{"name", "vol"}, {"size", "20G"}, {"sparse", true}}, c);
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "create", "-s", "-V", "21474836480", "tank/home/vol"}));
+        QVERIFY(!p.warnings.filter("promises more space than it reserves").isEmpty());
+        QVERIFY(argv(t, "zfs.create.volume", "tank/home", {{"name", "vol"}, {"size", "big"}, {"sparse", true}})[0].contains("number with a unit"));
+
+        // Rename and move within the pool.
+        p = makePlan(t, "zfs.rename", "dataset:tank/home/alice", {{"name", "tank/alice"}}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "rename", "tank/home/alice", "tank/alice"}));
+        QCOMPARE(makePlan(t, "zfs.rename", "dataset:tank/home", {{"name", "tank/users"}}, c).affected,
+                 QStringList({"tank/home", "tank/home@monday", "tank/home/alice"}));
+        QVERIFY(argv(t, "zfs.rename", "tank/home/alice", {{"name", "scratch/alice"}})[0].contains("into another pool"));
+        QVERIFY(argv(t, "zfs.rename", "tank/home/alice", {{"name", "tank/clone"}})[0].contains("already exists"));
+        QVERIFY(argv(t, "zfs.rename", "tank/home/alice", {{"name", "tank/nope/alice"}})[0].contains("does not exist"));
+        QVERIFY(argv(t, "zfs.rename", "tank/home/alice", {{"name", "tank/home/alice"}})[0].contains("already its name"));
+        QVERIFY(argv(t, "zfs.rename", "tank/home", {{"name", "tank/home/alice/home"}})[0].contains("inside itself"));
+        QVERIFY(argv(t, "zfs.rename", "tank/home/alice", {{"name", "alice"}})[0].contains("Give the full new name"));
+        QVERIFY(argv(t, "zfs.rename", "tank", {{"name", "tank2"}})[0].contains("rename the pool instead"));
+
+        QCOMPARE(argv(t, "zfs.promote", "tank/clone"), QStringList({"zfs", "promote", "tank/clone"}));
+        QVERIFY(argv(t, "zfs.promote", "tank/home")[0].contains("Only a clone"));
+
+        // Destroy: the full name is typed, everything that goes is listed, and nothing is taken along silently.
+        p = makePlan(t, "zfs.destroy", "dataset:tank/home/alice", {}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("tank/home/alice"));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "destroy", "tank/home/alice"}));
+        QVERIFY(argv(t, "zfs.destroy", "tank/home")[0].contains("tank/clone is a clone of tank/home@monday"));
+        QVERIFY(argv(t, "zfs.destroy", "tank")[0].contains("destroy the pool instead"));
+        RawInputs noClone = in;
+        QStringList rows = noClone.zfsList.split('\n');
+        rows.removeIf([](const QString &r) { return r.startsWith("tank/clone\t"); });
+        noClone.zfsList = rows.join('\n');
+        const Topology nt = buildTopology(noClone);
+        p = makePlan(nt, "zfs.destroy", "dataset:tank/home", {}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "destroy", "-r", "tank/home"}));
+        QCOMPARE(p.affected, QStringList({"tank/home", "tank/home@monday", "tank/home/alice"}));
+
+        // In use, booted from, or holding the running system: refused.
+        busy << "vim (process 7, user alice): 1 open file";
+        QVERIFY(argv(t, "zfs.destroy", "tank/home/alice")[0].contains("/tank/home/alice: vim"));
+        QVERIFY(argv(t, "zfs.rename", "tank/home/alice", {{"name", "tank/alice"}})[0].contains("vim"));
+        busy.clear();
+        RawInputs boot = noClone;
+        boot.zpoolList.replace("\toff\t-\n", "\toff\ttank/home/alice\n");
+        QVERIFY(argv(buildTopology(boot), "zfs.destroy", "tank/home")[0].contains("boots from tank/home/alice"));
+        RawInputs root = noClone;
+        for (RawMount &m : root.mounts)
+            if (m.path == "/")
+                m.source = "tank/home/alice";
+        QVERIFY(argv(buildTopology(root), "zfs.destroy", "tank/home")[0].contains("root filesystem of the running system"));
+
+        auto ops = [&](const QString &ds) {
+            QStringList l;
+            for (const Action &a : actionsFor(t, "dataset:" + ds))
+                if (a.op.startsWith("zfs.") && a.op != "zfs.snapshot")
+                    l << a.op + (a.advanced ? "(advanced)" : "");
+            return l;
+        };
+        QCOMPARE(ops("tank/home"), QStringList({"zfs.create", "zfs.create.volume", "zfs.rename", "zfs.destroy(advanced)"}));
+        QCOMPARE(ops("tank/clone"), QStringList({"zfs.create", "zfs.create.volume", "zfs.rename", "zfs.promote", "zfs.destroy(advanced)"}));
+        QCOMPARE(ops("tank"), QStringList({"zfs.create", "zfs.create.volume"}));  // the root dataset goes with the pool
+    }
+
     void poolMaintenance()
     {
         // tank with the given scan_stats, as zpool status -j -p reports them.

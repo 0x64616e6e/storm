@@ -177,6 +177,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         out.push_back({"zfs.snapshot", nodeId, "Create snapshot", true, {},
                        {{"name", "Snapshot name", "string", "@timestamp"},
                         {"recursive", "Include all descendant datasets", "bool", false}}});
+        datasetActions(t, *n, out);
     } else if (n->kind == "mount") {
         unmountAction(nodeId);
     } else if (n->kind == "pool") {
@@ -210,6 +211,10 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "unmount" || op == "unmount.tree" || op == "unmount.force") planUnmount(t, *n, op, ctx, p);
     else if (op == "zfs.snapshot") planSnapshot(t, *n, params, p);
     else if (op == "zpool.scrub") planScrub(*n, p);
+    else if (op == "zfs.create" || op == "zfs.create.volume") planDatasetCreate(t, *n, op, params, p);
+    else if (op == "zfs.rename") planDatasetRename(t, *n, params, ctx, p);
+    else if (op == "zfs.promote") planDatasetPromote(t, *n, p);
+    else if (op == "zfs.destroy") planDatasetDestroy(t, *n, ctx, p);
     else if (op.startsWith("vdev.")) planVdev(t, *n, op, params, p);
     else if (op.startsWith("zpool.scrub.") || op.startsWith("zpool.trim") || op == "zpool.set" || op == "zpool.upgrade")
         planPoolMaintenance(t, *n, op, params, p);

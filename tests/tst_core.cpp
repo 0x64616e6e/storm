@@ -1247,7 +1247,7 @@ private slots:
             QVERIFY2(!q.executable() && q.blockers.join(' ').contains("root filesystem of the running system"), op);
         }
         for (const Action &a : actionsFor(rt, "pool:tank"))
-            if (a.op.startsWith("zpool.") && a.op != "zpool.scrub")
+            if (a.op == "zpool.export" || a.op == "zpool.rename" || a.op == "zpool.destroy")
                 QVERIFY2(!a.enabled, qPrintable(a.op));
 
         // Destroy: the pool's own name must be typed, and everything in it is listed.
@@ -1271,9 +1271,109 @@ private slots:
 
         QStringList ops;
         for (const Action &a : actionsFor(t, "pool:scratch"))
-            if (a.op.startsWith("zpool."))
+            if (a.op == "zpool.export" || a.op == "zpool.rename" || a.op == "zpool.destroy")
                 ops << a.op + (a.advanced ? "(advanced)" : "");
-        QCOMPARE(ops, QStringList({"zpool.scrub", "zpool.export", "zpool.rename", "zpool.destroy(advanced)"}));
+        QCOMPARE(ops, QStringList({"zpool.export", "zpool.rename", "zpool.destroy(advanced)"}));
+    }
+
+    void poolMaintenance()
+    {
+        // tank with the given scan_stats, as zpool status -j -p reports them.
+        auto withScan = [](const QJsonObject &stats, const QString &status = {}) {
+            RawInputs in = inputs();
+            QJsonObject root = QJsonDocument::fromJson(in.zpoolStatusJson).object();
+            QJsonObject pools = root["pools"].toObject(), tank = pools["tank"].toObject();
+            if (!stats.isEmpty())
+                tank["scan_stats"] = stats;
+            if (!status.isEmpty())
+                tank["status"] = status;
+            pools["tank"] = tank;
+            root["pools"] = pools;
+            in.zpoolStatusJson = QJsonDocument(root).toJson();
+            return in;
+        };
+        auto argv = [](const Topology &topo, const QString &op, const QJsonObject &params = {}) {
+            const Plan p = makePlan(topo, op, "pool:tank", params, PlanContext());
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps[0].argv;
+        };
+        auto ops = [](const Topology &topo) {
+            QStringList l;
+            for (const Action &a : actionsFor(topo, "pool:tank"))
+                if (a.op.startsWith("zpool.scrub") || a.op == "zpool.upgrade")
+                    l << a.op + (a.enabled ? "" : "!");
+            return l;
+        };
+
+        // A running scrub can be paused or stopped, and shows how far it is.
+        const Topology running = buildTopology(withScan({{"function", "SCRUB"}, {"state", "SCANNING"}, {"to_examine", "1000"}, {"issued", "421"}, {"scrub_pause", "0"}}));
+        QCOMPARE(running.node("pool:tank")->str("scanSummary"), QString("scrub in progress, 42.1% done (421 B of 1000 B checked)"));
+        QCOMPARE(ops(running), QStringList({"zpool.scrub!", "zpool.scrub.pause", "zpool.scrub.stop", "zpool.upgrade!"}));
+        QCOMPARE(argv(running, "zpool.scrub.pause"), QStringList({"zpool", "scrub", "-p", "tank"}));
+        QCOMPARE(argv(running, "zpool.scrub.stop"), QStringList({"zpool", "scrub", "-s", "tank"}));
+        QVERIFY(argv(running, "zpool.scrub.resume")[0].contains("no paused scrub"));
+
+        const Topology paused = buildTopology(withScan({{"function", "SCRUB"}, {"state", "SCANNING"}, {"to_examine", "1000"}, {"issued", "421"}, {"scrub_pause", "1796515478"}}));
+        QVERIFY(paused.node("pool:tank")->str("scanSummary").startsWith("scrub paused, 42.1% done"));
+        QCOMPARE(ops(paused), QStringList({"zpool.scrub!", "zpool.scrub.resume", "zpool.scrub.stop", "zpool.upgrade!"}));
+        QCOMPARE(argv(paused, "zpool.scrub.resume"), QStringList({"zpool", "scrub", "tank"}));
+        QVERIFY(argv(paused, "zpool.scrub.pause")[0].contains("already paused"));
+
+        // A resilver is not a scrub: it cannot be paused or stopped here.
+        const Topology resilver = buildTopology(withScan({{"function", "RESILVER"}, {"state", "SCANNING"}, {"to_examine", "10"}, {"issued", "5"}}));
+        QCOMPARE(ops(resilver), QStringList({"zpool.scrub!", "zpool.upgrade!"}));
+        QVERIFY(argv(resilver, "zpool.scrub.stop")[0].contains("running a resilver, not a scrub"));
+
+        const Topology finished = buildTopology(withScan({{"function", "SCRUB"}, {"state", "FINISHED"}, {"end_time", "1796515478"}, {"errors", "0"}}));
+        QVERIFY2(finished.node("pool:tank")->str("scanSummary").startsWith("last scrub finished 20") && finished.node("pool:tank")->str("scanSummary").endsWith("0 error(s)"),
+                 qPrintable(finished.node("pool:tank")->str("scanSummary")));
+        QCOMPARE(ops(finished), QStringList({"zpool.scrub", "zpool.upgrade!"}));
+        QVERIFY(argv(finished, "zpool.scrub.pause")[0].contains("No scrub is running"));
+
+        // TRIM of the pool's free space.
+        const Topology t = buildTopology(inputs());
+        QCOMPARE(argv(t, "zpool.trim"), QStringList({"zpool", "trim", "tank"}));
+        QCOMPARE(argv(t, "zpool.trim.cancel"), QStringList({"zpool", "trim", "-c", "tank"}));
+        RawInputs noTrim = inputs();
+        noTrim.deleteMethod = {{"ada0", "NONE"}, {"ada1", "NONE"}};
+        QVERIFY(argv(buildTopology(noTrim), "zpool.trim")[0].contains("None of the pool's devices supports TRIM"));
+        noTrim.deleteMethod = {{"ada0", "NONE"}, {"ada1", "DSM_TRIM"}};
+        QVERIFY(!makePlan(buildTopology(noTrim), "zpool.trim", "pool:tank", {}, PlanContext()).warnings.filter("ada0 do not support TRIM").isEmpty());
+
+        // Properties: only known ones, only valid values, only a real change.
+        QCOMPARE(argv(t, "zpool.set", {{"property", "autotrim"}, {"value", "on"}}), QStringList({"zpool", "set", "autotrim=on", "tank"}));
+        QVERIFY(argv(t, "zpool.set", {{"property", "autotrim"}, {"value", "off"}})[0].contains("already 'off'"));
+        QVERIFY(argv(t, "zpool.set", {{"property", "autotrim"}, {"value", "maybe"}})[0].contains("can be: on, off"));
+        QVERIFY(argv(t, "zpool.set", {{"property", "ashift"}, {"value", "12"}})[0].contains("Choose a property"));
+        QVERIFY(argv(t, "zpool.set", {{"property", "autotrim=on -f"}, {"value", "on"}})[0].contains("Choose a property"));
+        QCOMPARE(argv(t, "zpool.set", {{"property", "comment"}, {"value", "backup pool"}}), QStringList({"zpool", "set", "comment=backup pool", "tank"}));
+        QVERIFY(argv(t, "zpool.set", {{"property", "comment"}, {"value", QString(33, 'x')}})[0].contains("at most 32"));
+        QCOMPARE(argv(t, "zpool.set", {{"property", "bootfs"}, {"value", "tank/home"}}), QStringList({"zpool", "set", "bootfs=tank/home", "tank"}));
+        QVERIFY(argv(t, "zpool.set", {{"property", "bootfs"}, {"value", "scratch"}})[0].contains("must be a filesystem in pool tank"));
+        QVERIFY(argv(t, "zpool.set", {{"property", "bootfs"}, {"value", "tank/home@monday"}})[0].contains("must be a filesystem"));
+        QVERIFY(argv(t, "zpool.set", {{"property", "bootfs"}, {"value", ""}})[0].contains("already not set"));
+        Plan p = makePlan(t, "zpool.set", "pool:tank", {{"property", "failmode"}, {"value", "panic"}}, PlanContext());
+        QVERIFY(p.executable() && !p.warnings.filter("crashes on purpose").isEmpty());
+        // When the collector supplies the extra columns, the current values are known.
+        RawInputs full = inputs();
+        full.zpoolList = "tank\t1000\t850\t150\t10\t85\t1.00\tONLINE\t1\toff\ttank/home\ton\toff\tcontinue\toff\tmain pool\n";
+        const Topology ft = buildTopology(full);
+        QCOMPARE(ft.node("pool:tank")->str("failmode"), QString("continue"));
+        QCOMPARE(ft.node("pool:tank")->str("comment"), QString("main pool"));
+        QVERIFY(argv(ft, "zpool.set", {{"property", "autoexpand"}, {"value", "on"}})[0].contains("already 'on'"));
+        QCOMPARE(argv(ft, "zpool.set", {{"property", "bootfs"}, {"value", ""}}), QStringList({"zpool", "set", "bootfs=", "tank"}));
+
+        // Upgrading features is offered only when ZFS says there is something to enable, and is typed.
+        QVERIFY(argv(t, "zpool.upgrade").contains("upgrade"));  // the plan itself is always available by name...
+        QVERIFY(ops(t).contains("zpool.upgrade!"));             // ...but the action is disabled without a reason to
+        RawInputs old = withScan({}, "Some supported and requested features are not enabled on the pool. The pool can still be used, but some features are unavailable.");
+        old.zpoolList = full.zpoolList;
+        const Topology ot = buildTopology(old);
+        QVERIFY(ops(ot).contains("zpool.upgrade"));
+        p = makePlan(ot, "zpool.upgrade", "pool:tank", {}, PlanContext());
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "upgrade", "tank"}));
+        QCOMPARE(p.confirmToken, QString("tank"));
+        QVERIFY(!p.warnings.filter("There is no way back").isEmpty());
+        QVERIFY(!p.warnings.filter("update the boot code").isEmpty());  // bootfs is set on this pool
     }
 
     void poolDevices()

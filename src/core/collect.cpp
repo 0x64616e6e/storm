@@ -118,7 +118,7 @@ RawInputs Collector::collect()
     // root would otherwise load it as a side effect of merely looking.
     if (modfind("zfs") >= 0 && !resolveTool("zpool").isEmpty()) {
         const RunResult list = runCommand({"zpool", "list", "-Hp", "-o",
-            "name,size,alloc,free,frag,cap,dedup,health,guid,autotrim,bootfs"});
+            "name,size,alloc,free,frag,cap,dedup,health,guid,autotrim,bootfs,autoexpand,autoreplace,failmode,listsnapshots,comment"});
         const RunResult status = runCommand({"zpool", "status", "-j", "-p"});
         const RunResult sets = runCommand({"zfs", "list", "-Hp", "-t", "all", "-o",
             "name,type,used,avail,refer,mountpoint,mounted,origin,compression,compressratio,"

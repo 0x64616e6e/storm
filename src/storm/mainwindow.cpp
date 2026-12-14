@@ -773,6 +773,7 @@ void MainWindow::showHealth(const Node &n)
         const QJsonObject scan = n.attrs.value("scan").toObject();
         if (scan.isEmpty())
             line("Last scrub", "No scrub or resilver has been recorded for this pool");
+        line("Scrub / resilver", n.str("scanSummary"));
         for (auto i = scan.begin(); i != scan.end(); ++i)
             line("scan · " + i.key(), i.value().isString() ? i.value().toString() : i.value().toVariant().toString());
         html += "</table>";

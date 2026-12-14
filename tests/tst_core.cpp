@@ -1364,13 +1364,95 @@ private slots:
         auto ops = [&](const QString &ds) {
             QStringList l;
             for (const Action &a : actionsFor(t, "dataset:" + ds))
-                if (a.op.startsWith("zfs.") && a.op != "zfs.snapshot")
+                if (a.op.startsWith("zfs.") && a.op != "zfs.snapshot" && a.op != "zfs.set" && a.op != "zfs.inherit")
                     l << a.op + (a.advanced ? "(advanced)" : "");
             return l;
         };
         QCOMPARE(ops("tank/home"), QStringList({"zfs.create", "zfs.create.volume", "zfs.rename", "zfs.destroy(advanced)"}));
         QCOMPARE(ops("tank/clone"), QStringList({"zfs.create", "zfs.create.volume", "zfs.rename", "zfs.promote", "zfs.destroy(advanced)"}));
         QCOMPARE(ops("tank"), QStringList({"zfs.create", "zfs.create.volume"}));  // the root dataset goes with the pool
+    }
+
+    void datasetProperties()
+    {
+        const Topology t = buildTopology(inputs());
+        PlanContext c = ctx();
+        QStringList busy;
+        c.holders = [&](const QString &mp) { return mp == "/tank/home/alice" ? busy : QStringList(); };
+        auto set = [&](const QString &ds, const QString &prop, const QString &value) {
+            const Plan p = makePlan(t, "zfs.set", "dataset:" + ds, {{"property", prop}, {"value", value}}, c);
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps[0].argv;
+        };
+
+        // Fixed sets of values, with compression levels accepted too.
+        QCOMPARE(set("tank/home", "compression", "zstd"), QStringList({"zfs", "set", "compression=zstd", "tank/home"}));
+        QCOMPARE(set("tank/home", "compression", "zstd-19").join(" ").section(" ", 2, 2), QString("compression=zstd-19"));
+        QCOMPARE(set("tank/home", "compression", "gzip-9").join(" ").section(" ", 2, 2), QString("compression=gzip-9"));
+        QVERIFY(set("tank/home", "compression", "lz4")[0].contains("already lz4"));  // the fixture's current value
+        QVERIFY(set("tank/home", "compression", "zstd-99")[0].contains("compression can be"));
+        QVERIFY(set("tank/home", "atime", "sometimes")[0].contains("atime can be: on, off"));
+        QCOMPARE(set("tank/home", "atime", "off").join(" ").section(" ", 2, 2), QString("atime=off"));
+
+        // Sizes are checked and passed to ZFS as exact bytes.
+        QCOMPARE(set("tank/home", "quota", "50G").join(" ").section(" ", 2, 2), QString("quota=53687091200"));
+        QCOMPARE(set("tank/home", "quota", "none").join(" ").section(" ", 2, 2), QString("quota=none"));
+        QCOMPARE(set("tank/home", "recordsize", "1M").join(" ").section(" ", 2, 2), QString("recordsize=1048576"));
+        QVERIFY(set("tank/home", "recordsize", "3M")[0].contains("power of two"));
+        QVERIFY(set("tank/home", "recordsize", "32M")[0].contains("power of two"));
+        QVERIFY(set("tank/home", "quota", "lots")[0].contains("as a size"));
+        QVERIFY(set("tank/home", "quota", "50")[0].contains("already uses"));  // 50 bytes; the fixture dataset uses 100
+        QVERIFY(set("tank/home", "volsize", "10G")[0].contains("Only volumes have a size"));
+
+        // What ZFS reports, and what is fixed at creation, cannot be set.
+        QVERIFY(set("tank/home", "used", "1G")[0].contains("Reported by ZFS"));
+        QVERIFY(set("tank/home", "casesensitivity", "insensitive")[0].contains("Fixed when the dataset is created"));
+        QVERIFY(set("tank/home", "encryption", "on")[0].contains("Fixed when the dataset is created"));
+        for (const char *bad : {"", "Compression", "compression=off", "a b", "-o", "quota;reboot"})
+            QVERIFY2(set("tank/home", bad, "on")[0].contains("Choose a property"), bad);
+        QVERIFY(set("tank/home", "sharenfs", "line one\nline two")[0].contains("plain text on one line"));
+
+        // Unknown and user properties pass through, with a note.
+        Plan p = makePlan(t, "zfs.set", "dataset:tank/home", {{"property", "com.example:backup"}, {"value", "weekly"}}, c);
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "set", "com.example:backup=weekly", "tank/home"}));
+        QVERIFY(!p.warnings.filter("user property").isEmpty());
+        p = makePlan(t, "zfs.set", "dataset:tank/home", {{"property", "futurefeature"}, {"value", "on"}}, c);
+        QVERIFY(p.executable() && !p.warnings.filter("STORM does not know the property").isEmpty());
+
+        // Changing where a filesystem is mounted remounts it: nobody may be using it, and the new place must be free.
+        p = makePlan(t, "zfs.set", "dataset:tank/home/alice", {{"property", "mountpoint"}, {"value", "/srv/alice"}}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "set", "mountpoint=/srv/alice", "tank/home/alice"}));
+        QVERIFY(!p.steps[0].cancelSafe);
+        QVERIFY(!p.changes.filter("mount it again at its new place").isEmpty());
+        busy << "vim (process 7, user alice): 1 open file";
+        QVERIFY(set("tank/home/alice", "mountpoint", "/srv/alice")[0].contains("/tank/home/alice is in use by vim"));
+        QVERIFY(set("tank/home", "mountpoint", "/srv/home")[0].contains("vim"));  // a child below it is busy
+        QVERIFY(set("tank/home/alice", "canmount", "off")[0].contains("vim"));
+        QCOMPARE(set("tank/home/alice", "compression", "zstd").join(" ").section(" ", 2, 2), QString("compression=zstd"));  // unrelated to mounting: fine
+        busy.clear();
+        QVERIFY(set("tank/home/alice", "mountpoint", "/tank")[0].contains("already mounted at /tank"));
+        QVERIFY(set("tank/home/alice", "mountpoint", "relative")[0].contains("absolute path"));
+        QCOMPARE(set("tank/home/alice", "mountpoint", "legacy").join(" ").section(" ", 2, 2), QString("mountpoint=legacy"));
+        QVERIFY(!makePlan(t, "zfs.set", "dataset:tank/home", {{"property", "mountpoint"}, {"value", "/srv/home"}}, c).warnings.filter("move with it").isEmpty());
+
+        // Risky settings say so.
+        QVERIFY(!makePlan(t, "zfs.set", "dataset:tank/home", {{"property", "sync"}, {"value", "disabled"}}, c).warnings.filter("believed were committed").isEmpty());
+        QVERIFY(!makePlan(t, "zfs.set", "dataset:tank/home", {{"property", "dedup"}, {"value", "on"}}, c).warnings.filter("does not undo it").isEmpty());
+
+        // Reset to the inherited value.
+        p = makePlan(t, "zfs.inherit", "dataset:tank/home/alice", {{"property", "compression"}}, c);
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "inherit", "compression", "tank/home/alice"}));
+        QVERIFY(!p.changes.filter("follows tank/home").isEmpty());
+        QVERIFY(!makePlan(t, "zfs.inherit", "dataset:tank", {{"property", "compression"}}, c).changes.filter("ZFS default applies").isEmpty());
+        QVERIFY(!makePlan(t, "zfs.inherit", "dataset:tank/home", {{"property", "used"}}, c).executable());
+        QVERIFY(!makePlan(t, "zfs.set", "snapshot:tank/home@monday", {{"property", "atime"}, {"value", "off"}}, c).executable());
+
+        // Shrinking a volume is destructive; the table the GUI reads agrees with the planner.
+        const PropertyInfo comp = datasetPropertyInfo("compression");
+        QVERIFY(comp.known && comp.editable && comp.choices.contains("zstd"));
+        QVERIFY(!datasetPropertyInfo("used").editable && !datasetPropertyInfo("volblocksize").editable);
+        QVERIFY(datasetPropertyInfo("org.example:x").editable && !datasetPropertyInfo("org.example:x").known);
+        QVERIFY(commonDatasetProperties().contains("mountpoint"));
     }
 
     void poolMaintenance()

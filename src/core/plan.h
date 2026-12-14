@@ -80,6 +80,17 @@ struct PlanContext {
 
 QVector<Action> actionsFor(const Topology &t, const QString &nodeId);
 
+// What STORM knows about a ZFS dataset property, for building an editor.
+struct PropertyInfo {
+    QString name;
+    bool known = false;     // STORM can validate its value
+    bool editable = false;  // it can be set at all
+    QStringList choices;    // the values it takes, when it is one of a fixed set
+    QString hint;
+};
+PropertyInfo datasetPropertyInfo(const QString &name);
+QStringList commonDatasetProperties();
+
 Plan makePlan(const Topology &t, const QString &op, const QString &target,
               const QJsonObject &params, const PlanContext &ctx);
 

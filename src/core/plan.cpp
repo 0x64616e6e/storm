@@ -178,6 +178,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
                        {{"name", "Snapshot name", "string", "@timestamp"},
                         {"recursive", "Include all descendant datasets", "bool", false}}});
         datasetActions(t, *n, out);
+        propertyActions(*n, out);
     } else if (n->kind == "mount") {
         unmountAction(nodeId);
     } else if (n->kind == "pool") {
@@ -213,6 +214,7 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "zpool.scrub") planScrub(*n, p);
     else if (op == "zfs.create" || op == "zfs.create.volume") planDatasetCreate(t, *n, op, params, p);
     else if (op == "zfs.rename") planDatasetRename(t, *n, params, ctx, p);
+    else if (op == "zfs.set" || op == "zfs.inherit") planDatasetProperty(t, *n, op, params, ctx, p);
     else if (op == "zfs.promote") planDatasetPromote(t, *n, p);
     else if (op == "zfs.destroy") planDatasetDestroy(t, *n, ctx, p);
     else if (op.startsWith("vdev.")) planVdev(t, *n, op, params, p);

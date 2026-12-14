@@ -20,6 +20,8 @@ public:
     ~Engine() override;
 
     void start(bool watchSystem = true);
+    // Where stormd keeps saved partition tables; call before start().
+    void setBackupDir(const QString &dir) { collector_.setBackupDir(dir); }
 
     const Topology &topology() const { return topology_; }
     quint64 generation() const { return generation_; }

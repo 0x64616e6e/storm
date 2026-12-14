@@ -14,6 +14,7 @@ public:
     explicit Journal(const QString &path) : path_(path) {}
     bool write(QJsonObject record, QString *error = nullptr);
     const QString &path() const { return path_; }
+    QString backupDir() const;  // saved partition tables and fstab copies live beside the journal
 
 private:
     QString path_;
@@ -25,6 +26,7 @@ struct StepRecord {
     bool ran = false;
     int exitCode = -1;
     QString out, err, error;
+    QString stdinBackup;       // backup file fed to the command on stdin
     QString capture, savedTo;  // stdout saved as a backup file
     QJsonObject edit;          // file edit done by stormd instead of a command
     QDateTime started, finished;

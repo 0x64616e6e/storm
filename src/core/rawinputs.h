@@ -30,6 +30,7 @@ struct RawInputs {
     QHash<QString, QString> fstyp;        // provider name -> fstyp(8) result
     QHash<QString, QJsonObject> health;   // disk name -> health object
     QString fstab;                        // contents of /etc/fstab
+    QVector<QPair<QString, QString>> backups;  // saved partition tables: file name, contents
     bool privileged = false;
     QStringList errors;
 };

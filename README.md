@@ -81,7 +81,8 @@ with their source, mounts, swap, health (smartctl or nvmecontrol), capability
 detection, warnings.
 
 Operations: mount, unmount, add and remove /etc/fstab entries, ZFS snapshot
-(optionally recursive), start a scrub, destroy a partition table. Formatting,
+(optionally recursive), start a scrub, and partition tables: create (GPT, MBR,
+BSD), destroy, save, restore a saved one, repair a corrupt one. Formatting,
 creating partitions and the other destructive operations are not implemented
 yet.
 

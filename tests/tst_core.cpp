@@ -42,7 +42,7 @@ QString geomXml()
     QString x = "<mesh>";
     x += "<class id=\"k1\"><name>SWAP</name><geom id=\"g0\"><name>swap</name><rank>3</rank>" + consumer("p_ada0p2") + "</geom></class>";
     x += "<class id=\"k2\"><name>DISK</name>";
-    for (const char *d : {"ada0", "ada1", "ada2", "ada3"})
+    for (const char *d : {"ada0", "ada1", "ada2", "ada3", "ada4"})
         x += QStringLiteral("<geom id=\"g_%1\"><name>%1</name><rank>1</rank><config></config>").arg(d)
              + provider(QStringLiteral("p_%1").arg(d), d, (last + 41) * 512,
                         QStringLiteral("<ident>SER-%1</ident><lunid>5000c500%1</lunid><descr>TestDisk 1TB</descr><rotationrate>7200</rotationrate>").arg(d))
@@ -120,6 +120,12 @@ RawInputs inputs()
                "# old data disk, long gone\n"
                "/dev/ada9p1 /data ufs rw 2 2\n"
                "none /var/run/user tmpfs rw 0 0\n";
+    in.backups = {{"20261201-101500-abcdef12-gpart-backup-da0.txt", "MBR 4\n1 fat32 63 60125121 \n"},
+                  {"20261101-090000-12345678-gpart-backup-da0.txt", "MBR 4\n1 fat32 63 1000 \n"},
+                  {"20261001-080000-0000aaaa-gpart-backup-da0.txt", "MBR 4\n1 fat32 63 99999999999 \n"},
+                  {"20260901-080000-0000bbbb-gpart-backup-da0.txt", "hello"},
+                  {"20261201-101500-abcdef12-gpart-backup-ada2.txt", "GPT 128\n1 freebsd-ufs 40 2048 data\n"},
+                  {"notes-gpart-backup-da0.txt", "MBR 4\n"}};
     in.privileged = true;
     return in;
 }
@@ -139,7 +145,7 @@ private slots:
     void geomStackIsOneGraph()
     {
         const Topology t = buildTopology(inputs());
-        QCOMPARE(t.ofKind("disk").size(), 5);
+        QCOMPARE(t.ofKind("disk").size(), 6);
         QCOMPARE(t.node("partition:ada0p3")->str("type"), QString("freebsd-zfs"));
         QCOMPARE(t.node("disk:ada0")->str("ident"), QString("SER-ada0"));
         // The mirror sits on two disks and carries a pool: disk -> gmirror -> vdev -> pool -> dataset -> mount.
@@ -403,6 +409,143 @@ private slots:
         RawInputs anon = in;
         anon.geomXml.replace("<ident>USB123</ident>", "");
         QCOMPARE(makePlan(buildTopology(anon), "gpart.destroy", "disk:da0", {}, ctx()).confirmToken, QString("da0"));
+    }
+
+    // ---- Partition tables ----
+
+    void partitionTableCreateAndRepair()
+    {
+        const RawInputs in = inputs();
+        const Topology t = buildTopology(in);
+        Plan p = makePlan(t, "gpart.create", "disk:ada4", {{"scheme", "gpt"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("ada4"));  // serial SER-ada4
+        QCOMPARE(p.steps.size(), 1);
+        QCOMPARE(p.steps[0].argv, QStringList({"gpart", "create", "-s", "gpt", "ada4"}));
+        QVERIFY(!p.steps[0].cancelSafe);
+        QVERIFY(!makePlan(t, "gpart.create", "disk:ada4", {{"scheme", "MBR"}}, ctx()).warnings.filter("legacy").isEmpty());
+        for (const char *bad : {"", "zfs", "gpt -F", "GPT;"})
+            QVERIFY2(!makePlan(t, "gpart.create", "disk:ada4", {{"scheme", bad}}, ctx()).executable(), bad);
+        QVERIFY(makePlan(t, "gpart.create", "disk:da0", {{"scheme", "GPT"}}, ctx()).blockers.join(' ').contains("already has a MBR partition table"));
+        QVERIFY(makePlan(t, "gpart.create", "disk:ada2", {{"scheme", "GPT"}}, ctx()).blockers.join(' ').contains("GEOM MIRROR"));
+
+        // MBR and BSD cannot describe more than 2^32 sectors.
+        RawInputs big = in;
+        QVERIFY(big.geomXml.contains("<name>ada4</name><mediasize>1024000020992</mediasize>"));
+        big.geomXml.replace("<name>ada4</name><mediasize>1024000020992</mediasize>", "<name>ada4</name><mediasize>3298534883328</mediasize>");
+        const Topology bt = buildTopology(big);
+        QVERIFY(makePlan(bt, "gpart.create", "disk:ada4", {{"scheme", "MBR"}}, ctx()).blockers.join(' ').contains("use GPT"));
+        QVERIFY(makePlan(bt, "gpart.create", "disk:ada4", {{"scheme", "GPT"}}, ctx()).executable());
+
+        auto action = [](const Topology &topo, const QString &node, const QString &op) {
+            for (const Action &a : actionsFor(topo, node))
+                if (a.op == op)
+                    return a;
+            return Action{};
+        };
+        const Action create = action(t, "disk:ada4", "gpart.create");
+        QVERIFY(create.enabled);
+        QCOMPARE(create.params[0].choices, QStringList({"GPT", "MBR", "BSD"}));
+        QVERIFY(action(t, "disk:da0", "gpart.create").op.isEmpty());
+        QVERIFY(action(t, "partition:ada0p1", "gpart.create").op.isEmpty());  // not offered on ordinary partitions
+
+        // Repair is offered only for a table the kernel reports as corrupt.
+        QVERIFY(action(t, "disk:da0", "gpart.recover").op.isEmpty());
+        QVERIFY(!makePlan(t, "gpart.recover", "disk:da0", {}, ctx()).executable());
+        RawInputs corrupt = in;
+        corrupt.geomXml.replace("<last>60125183</last><state>OK</state>", "<last>60125183</last><state>CORRUPT</state>");
+        const Topology ct = buildTopology(corrupt);
+        QVERIFY(action(ct, "disk:da0", "gpart.recover").enabled);
+        p = makePlan(ct, "gpart.recover", "disk:da0", {}, ctx());
+        QVERIFY(p.executable());
+        QCOMPARE(p.steps[0].argv, QStringList({"gpart", "recover", "da0"}));
+        QCOMPARE(p.danger, Danger::Caution);
+    }
+
+    void partitionTableBackupAndRestore()
+    {
+        const RawInputs in = inputs();
+        const Topology t = buildTopology(in);
+        const QString newest = "20261201-101500-abcdef12-gpart-backup-da0.txt";
+
+        Plan p = makePlan(t, "gpart.backup", "disk:da0", {}, ctx());
+        QVERIFY(p.executable());
+        QCOMPARE(p.danger, Danger::Routine);
+        QVERIFY(p.confirmToken.isEmpty());
+        QCOMPARE(p.steps[0].capture, QString("gpart-backup-da0"));
+        QVERIFY(!makePlan(t, "gpart.backup", "disk:ada4", {}, ctx()).executable());
+
+        // Only tables saved from a device of this name are offered, newest first.
+        Action restore;
+        for (const Action &a : actionsFor(t, "disk:da0"))
+            if (a.op == "gpart.restore")
+                restore = a;
+        QVERIFY(restore.enabled);
+        QCOMPARE(restore.params[0].choices.size(), 4);
+        QCOMPARE(restore.params[0].choices.first(), newest);
+        for (const Action &a : actionsFor(t, "disk:ada4"))
+            QVERIFY(a.op != "gpart.restore");
+
+        p = makePlan(t, "gpart.restore", "disk:da0", {{"backup", newest}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("B123"));
+        QCOMPARE(p.affected, QStringList{"da0s1"});
+        QCOMPARE(p.steps.size(), 2);  // the current table is saved before it is replaced
+        QCOMPARE(p.steps[0].capture, QString("gpart-backup-da0"));
+        QCOMPARE(p.steps[1].argv, QStringList({"gpart", "restore", "-F", "-l", "da0"}));
+        QCOMPARE(p.steps[1].stdinBackup, newest);
+        QVERIFY(!p.steps[1].cancelSafe);
+        QVERIFY(p.preview.contains("1 fat32 63 60125121"));
+        QCOMPARE(Plan::fromJson(p.toJson()).steps[1].stdinBackup, newest);
+        QVERIFY(validatePlan(p, t, ctx()).isEmpty());
+
+        // The file changing between review and execution invalidates the plan.
+        RawInputs edited = in;
+        edited.backups[0].second = "MBR 4\n1 fat32 63 2048 \n";
+        QVERIFY(validatePlan(p, buildTopology(edited), ctx()).contains("different from the one that was reviewed"));
+
+        auto blocked = [&](const QString &node, const QString &file) {
+            const Plan q = makePlan(t, "gpart.restore", node, {{"backup", file}}, ctx());
+            return q.steps.isEmpty() ? q.blockers.join(' ') : QString();
+        };
+        QVERIFY(blocked("disk:da0", "20261001-080000-0000aaaa-gpart-backup-da0.txt").contains("larger device"));
+        QVERIFY(blocked("disk:da0", "20260901-080000-0000bbbb-gpart-backup-da0.txt").contains("not a valid gpart backup"));
+        QVERIFY(blocked("disk:da0", "20261201-101500-abcdef12-gpart-backup-ada2.txt").contains("no saved partition table"));
+        QVERIFY(blocked("disk:da0", "../../etc/passwd").contains("no saved partition table"));
+        QVERIFY(blocked("disk:da0", "").contains("no saved partition table"));
+        QVERIFY(!t.contains("backup:notes-gpart-backup-da0.txt"));  // not written by stormd: ignored
+    }
+
+    void restoreReadsOnlyFromTheBackupDirectory()
+    {
+        QTemporaryDir dir;
+        Journal journal(dir.filePath("audit.jsonl"));
+        QVERIFY(QDir().mkpath(journal.backupDir()));
+        {
+            QFile f(journal.backupDir() + "/saved.txt");
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("GPT 128\n1 efi 40 1024 \n");
+        }
+        JobManager jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
+                        [](const Plan &, const Topology &) { return QString(); }, &journal);
+        auto run = [&](const QString &file) {
+            Plan p;
+            p.title = "t";
+            p.steps = {{"Write the saved table", {"cat"}, false, {}, {}, file}};
+            QString err;
+            const QString id = jobs.submit(p, "u", 1, &err);
+            [&] { QTRY_VERIFY(jobs.job(id)->done()); }();
+            return *jobs.job(id);
+        };
+        const Job ok = run("saved.txt");
+        QCOMPARE(ok.state, QString("succeeded"));
+        QCOMPARE(ok.steps[0].out, QString("GPT 128\n1 efi 40 1024 \n"));  // the command received the file on stdin
+        for (const char *bad : {"../audit.jsonl", "/etc/passwd", "missing.txt", ".", ".hidden"}) {
+            const Job j = run(bad);
+            QVERIFY2(j.state == "failed" && !j.steps[0].ran, bad);
+        }
     }
 
     // ---- /etc/fstab ----

@@ -12,6 +12,8 @@ class Collector {
 public:
     RawInputs collect();
     void dropCaches();  // forget probed signatures and health readings
+    void setBackupDir(const QString &dir) { backupDir_ = dir; }
+
 
 private:
     struct Cached {
@@ -21,6 +23,7 @@ private:
     QHash<QString, Cached> fstypCache_;
     QHash<QString, QJsonObject> healthCache_;
     QDateTime healthAt_;
+    QString backupDir_;
 };
 
 }  // namespace storm

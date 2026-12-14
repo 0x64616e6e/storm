@@ -2,6 +2,7 @@
 
 #include "fstab.h"
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
@@ -425,6 +426,22 @@ struct Builder {
         }
     }
 
+    // Partition tables saved by stormd. They are not wired to a device: a
+    // device name is not an identity, so the plan that restores one checks fit.
+    void backups()
+    {
+        static const QRegularExpression name(QStringLiteral("^(\\d{8})-(\\d{6})-[0-9a-f]{8}-gpart-backup-(.+)\\.txt$"));
+        for (const auto &b : in.backups) {
+            const auto m = name.match(b.first);
+            if (!m.hasMatch())
+                continue;
+            const QDateTime taken = QDateTime::fromString(m.captured(1) + m.captured(2), "yyyyMMddHHmmss");
+            t.add("backup", b.first, QJsonObject{
+                {"device", m.captured(3)}, {"taken", taken.toString("yyyy-MM-dd HH:mm:ss") + " UTC"},
+                {"scheme", b.second.section('\n', 0, 0).section(' ', 0, 0)}, {"contents", b.second}});
+        }
+    }
+
     void vdevs(const QString &pool, const QJsonObject &children, const QString &parent, const QString &cls)
     {
         for (const QJsonValue &cv : children) {
@@ -551,6 +568,7 @@ Topology buildTopology(const RawInputs &in)
     b.zfs();     // before mounts so dataset nodes exist
     b.mounts();
     b.fstab();
+    b.backups();
     b.content();
     b.t.setAttr(b.t.add("meta", "discovery"), "privileged", in.privileged);
     if (!in.errors.isEmpty())

@@ -97,6 +97,10 @@ inline QString inUseReasonFor(const Topology &t, const Node &n) { return inUseRe
 QStringList poolCandidates(const Topology &t);
 const Node *candidateDevice(const Topology &t, const QString &choice);
 
+// plan_snapshot.cpp
+void planSnapshot(const Topology &t, const Node &n, const QString &op, const QJsonObject &params, const PlanContext &ctx, Plan &p);
+void snapshotActions(const Topology &t, const Node &n, QVector<Action> &out);
+
 // plan_props.cpp
 void planDatasetProperty(const Topology &t, const Node &n, const QString &op, const QJsonObject &params, const PlanContext &ctx, Plan &p);
 void propertyActions(const Node &n, QVector<Action> &out);

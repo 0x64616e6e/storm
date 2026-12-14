@@ -608,7 +608,19 @@ struct Builder {
                 a["readonly"] = f[12];
                 if (f[7] != "-") a["origin"] = f[7];
             }
+            if (f.size() >= 16) {  // creation time and number of holds, when the collector asked for them
+                a["creation"] = f[14].toLongLong();
+                if (snap)
+                    a["holds"] = f[15].toInt();
+            }
             rows.push_back({t.add(snap ? "snapshot" : "dataset", f[0], a), f[0], f[7], snap});
+        }
+        // Where a snapshot's contents can be looked at: the hidden .zfs directory of its mounted filesystem.
+        for (const Row &r : rows) {
+            const Node *parent = r.snap ? t.node("dataset:" + r.name.section('@', 0, 0)) : nullptr;
+            if (parent && parent->str("mounted") == "yes" && parent->str("mountpoint").startsWith('/'))
+                t.setAttr(r.id, "browse", QStringLiteral("%1/.zfs/snapshot/%2")
+                                              .arg(parent->str("mountpoint") == "/" ? QString() : parent->str("mountpoint"), r.name.section('@', 1)));
         }
         for (const Row &r : rows) {
             if (r.snap) {

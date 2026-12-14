@@ -276,9 +276,18 @@ MainWindow::MainWindow(Backend *backend, QWidget *parent) : QMainWindow(parent),
                               && !it->text(1).contains(f, Qt::CaseInsensitive));
             }
         });
-        snaps_ = makeTable({"Snapshot", "Used", "Referenced", "Clones"});
+        auto *sp = new QWidget;
+        auto *sl = new QVBoxLayout(sp);
+        snaps_ = makeTable({"Snapshot", "Created", "Used (unique)", "Referenced", "Holds", "Clones"});
+        sl->addWidget(snaps_);
+        sl->addWidget(new QLabel("Double-click a snapshot to open it: roll back, clone, hold or destroy it from its Operations tab."));
+        // Snapshots are not in the tree (there can be thousands); this list is how one is opened.
+        connect(snaps_, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem *i) {
+            select(i->data(0, IdRole).toString());
+            tabs_->setCurrentIndex(4);
+        });
         page->addTab(pp, "Properties");
-        page->addTab(snaps_, "Snapshots");
+        page->addTab(sp, "Snapshots");
         structure_->addWidget(page);
     }
     caps_ = makeTable({"Capability", "Status", "Details"});  // 4
@@ -745,7 +754,10 @@ void MainWindow::showStructure(const Node &n)
             QStringList clones;
             for (const QString &c : t.above(s))
                 clones << t.node(c)->name;
-            addRow(snaps_, {sn->name.section('@', 1), humanSize(sn->num("used")), humanSize(sn->num("refer")), clones.join(", ")}, s);
+            addRow(snaps_, {sn->name.section('@', 1),
+                            sn->num("creation") > 0 ? QDateTime::fromSecsSinceEpoch(sn->num("creation")).toString("yyyy-MM-dd HH:mm") : QString(),
+                            humanSize(sn->num("used")), humanSize(sn->num("refer")),
+                            sn->attrs.contains("holds") ? QString::number(sn->num("holds")) : QString(), clones.join(", ")}, s);
         }
         fitColumns(snaps_);
         props_->clear();

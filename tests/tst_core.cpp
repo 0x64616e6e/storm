@@ -1373,6 +1373,109 @@ private slots:
         QCOMPARE(ops("tank"), QStringList({"zfs.create", "zfs.create.volume"}));  // the root dataset goes with the pool
     }
 
+    void snapshots()
+    {
+        // tank/home gets two more snapshots after "monday", and tank/home/alice one of the same name as "tuesday".
+        auto with = [](int holdsOnWednesday, const QString &cloneOrigin = "tank/home@monday") {
+            RawInputs in = inputs();
+            auto row = [](const QString &name, qint64 created, int holds) {
+                return QStringList{name, "snapshot", "10", "-", "50", "-", "-", "-", "-", "1.00", "-", "-", "-", "g" + name,
+                                   QString::number(created), QString::number(holds)}.join('\t') + '\n';
+            };
+            in.zfsList += row("tank/home@tuesday", 200, 0) + row("tank/home@wednesday", 300, holdsOnWednesday) + row("tank/home/alice@tuesday", 210, 0);
+            in.zfsList.replace("\ttank/home@monday\tlz4", "\t" + cloneOrigin + "\tlz4");  // what tank/clone was cloned from
+            return buildTopology(in);
+        };
+        const Topology t = with(0);
+        PlanContext c = ctx();
+        QStringList busy, asked;
+        c.holders = [&](const QString &mp) { return mp == "/tank/home" ? busy : QStringList(); };
+        c.snapshotReclaim = [&](const QString &spec) { asked << spec; return qint64(12345); };
+        auto argv = [&](const Topology &topo, const QString &op, const QString &snap, const QJsonObject &params = {}) {
+            const Plan p = makePlan(topo, op, "snapshot:" + snap, params, c);
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps[0].argv;
+        };
+        QCOMPARE(t.node("snapshot:tank/home@monday")->str("browse"), QString("/tank/home/.zfs/snapshot/monday"));
+        QCOMPARE(t.node("snapshot:tank/home@wednesday")->num("creation"), 300);
+
+        // Rollback: later snapshots go, and the plan lists them. The newest needs no -r.
+        Plan p = makePlan(t, "zfs.rollback", "snapshot:tank/home@tuesday", {}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("tank/home@tuesday"));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "rollback", "-r", "tank/home@tuesday"}));
+        QCOMPARE(p.affected, QStringList{"tank/home@wednesday"});
+        QCOMPARE(argv(t, "zfs.rollback", "tank/home@wednesday"), QStringList({"zfs", "rollback", "tank/home@wednesday"}));
+        QCOMPARE(makePlan(t, "zfs.rollback", "snapshot:tank/home@monday", {}, c).affected, QStringList({"tank/home@tuesday", "tank/home@wednesday"}));
+        // A held later snapshot, a clone of a later snapshot, or a busy filesystem stops it.
+        QVERIFY(argv(with(1), "zfs.rollback", "tank/home@tuesday")[0].contains("tank/home@wednesday is held"));
+        QVERIFY(argv(with(0, "tank/home@tuesday"), "zfs.rollback", "tank/home@monday")[0].contains("tank/clone is a clone of the later snapshot tank/home@tuesday"));
+        QCOMPARE(argv(with(0, "tank/home@tuesday"), "zfs.rollback", "tank/home@tuesday"), QStringList({"zfs", "rollback", "-r", "tank/home@tuesday"}));  // its own clone survives
+        busy << "vim (process 7, user alice): 1 open file";
+        QVERIFY(argv(t, "zfs.rollback", "tank/home@tuesday")[0].contains("/tank/home is in use by vim"));
+        busy.clear();
+
+        // Clone.
+        QCOMPARE(argv(t, "zfs.clone", "tank/home@tuesday", {{"name", "tank/copy"}}), QStringList({"zfs", "clone", "tank/home@tuesday", "tank/copy"}));
+        QVERIFY(argv(t, "zfs.clone", "tank/home@tuesday", {{"name", "scratch/copy"}})[0].contains("same pool"));
+        QVERIFY(argv(t, "zfs.clone", "tank/home@tuesday", {{"name", "tank/clone"}})[0].contains("already exists"));
+        QVERIFY(argv(t, "zfs.clone", "tank/home@tuesday", {{"name", "copy"}})[0].contains("full name"));
+        QVERIFY(argv(t, "zfs.clone", "tank/home@tuesday", {{"name", "tank/nope/copy"}})[0].contains("does not exist"));
+        QVERIFY(argv(t, "zfs.clone", "tank/home@tuesday", {{"name", "tank/a@b"}})[0].contains("full name"));
+
+        // Hold and release.
+        QCOMPARE(argv(t, "zfs.hold", "tank/home@tuesday"), QStringList({"zfs", "hold", "storm", "tank/home@tuesday"}));
+        QCOMPARE(argv(t, "zfs.hold", "tank/home@tuesday", {{"tag", "keep"}})[2], QString("keep"));
+        QVERIFY(argv(t, "zfs.hold", "tank/home@tuesday", {{"tag", "two words"}})[0].contains("short tag"));
+        QVERIFY(argv(t, "zfs.release", "tank/home@tuesday")[0].contains("has no holds"));
+        QCOMPARE(argv(with(1), "zfs.release", "tank/home@wednesday", {{"tag", "keep"}}), QStringList({"zfs", "release", "keep", "tank/home@wednesday"}));
+
+        // Destroy one: the short name is typed, and ZFS is asked what it would free.
+        asked.clear();
+        p = makePlan(t, "zfs.snapshot.destroy", "snapshot:tank/home@tuesday", {}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "destroy", "tank/home@tuesday"}));
+        QCOMPARE(p.confirmToken, QString("tuesday"));
+        QCOMPARE(asked, QStringList{"tank/home@tuesday"});
+        bool sawReclaim = false;
+        for (const Fact &f : p.facts)
+            sawReclaim = sawReclaim || (f.label == "Space freed" && f.value.startsWith("12.1 KiB"));
+        QVERIFY(sawReclaim);
+        QVERIFY(argv(t, "zfs.snapshot.destroy", "tank/home@monday")[0].contains("tank/clone is a clone of tank/home@monday"));
+        QVERIFY(argv(with(1), "zfs.snapshot.destroy", "tank/home@wednesday")[0].contains("is held (1 hold)"));
+
+        // A range is written oldest%newest whichever end was picked, and lists everything in between.
+        p = makePlan(t, "zfs.snapshot.destroy", "snapshot:tank/home@wednesday", {{"upto", "tuesday"}}, c);
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "destroy", "tank/home@tuesday%wednesday"}));
+        QCOMPARE(p.affected, QStringList({"tank/home@tuesday", "tank/home@wednesday"}));
+        QCOMPARE(argv(t, "zfs.snapshot.destroy", "tank/home@tuesday", {{"upto", "wednesday"}})[2], QString("tank/home@tuesday%wednesday"));
+        QVERIFY(argv(t, "zfs.snapshot.destroy", "tank/home@wednesday", {{"upto", "monday"}})[0].contains("clone of tank/home@monday"));  // monday is in the range
+        QVERIFY(argv(t, "zfs.snapshot.destroy", "tank/home@tuesday", {{"upto", "nope"}})[0].contains("no other snapshot called nope"));
+        QCOMPARE(argv(t, "zfs.snapshot.destroy", "tank/home@tuesday", {{"upto", "(only this one)"}}), QStringList({"zfs", "destroy", "tank/home@tuesday"}));
+
+        // Recursive: the same name on the datasets below, each listed.
+        p = makePlan(t, "zfs.snapshot.destroy", "snapshot:tank/home@tuesday", {{"recursive", true}}, c);
+        QCOMPARE(p.steps[0].argv, QStringList({"zfs", "destroy", "-r", "tank/home@tuesday"}));
+        QCOMPARE(p.affected, QStringList({"tank/home@tuesday", "tank/home/alice@tuesday"}));
+        QVERIFY(argv(t, "zfs.snapshot.destroy", "tank/home@tuesday", {{"recursive", true}, {"upto", "wednesday"}})[0].contains("cannot be combined"));
+        // Without a way to ask ZFS, the plan says the freed space is not known rather than adding figures up.
+        const Plan blind = makePlan(t, "zfs.snapshot.destroy", "snapshot:tank/home@tuesday", {}, ctx());
+        bool sawUnknown = false;
+        for (const Fact &f : blind.facts)
+            sawUnknown = sawUnknown || (f.label == "Space freed" && f.value.startsWith("Not known"));
+        QVERIFY(sawUnknown);
+
+        auto ops = [&](const Topology &topo, const QString &snap) {
+            QStringList l;
+            for (const Action &a : actionsFor(topo, "snapshot:" + snap))
+                l << a.op + (a.advanced ? "(advanced)" : "") + (a.enabled ? "" : "!");
+            return l;
+        };
+        QCOMPARE(ops(t, "tank/home@tuesday"), QStringList({"zfs.clone", "zfs.hold", "zfs.rollback(advanced)", "zfs.snapshot.destroy(advanced)"}));
+        QCOMPARE(ops(with(1), "tank/home@wednesday"), QStringList({"zfs.clone", "zfs.hold", "zfs.release", "zfs.rollback(advanced)", "zfs.snapshot.destroy(advanced)!"}));
+        QVERIFY(!makePlan(t, "zfs.rollback", "dataset:tank/home", {}, c).executable());
+    }
+
     void datasetProperties()
     {
         const Topology t = buildTopology(inputs());

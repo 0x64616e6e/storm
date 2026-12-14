@@ -76,6 +76,8 @@ struct PlanContext {
     // What is using the filesystem mounted at a path right now; null: not checked.
     std::function<QStringList(const QString &)> holders;
     bool holdersComplete = true;  // false when only the caller's own processes are visible
+    // Bytes that destroying the given snapshot specification would free (zfs destroy -n); null or -1: unknown.
+    std::function<qint64(const QString &)> snapshotReclaim;
 };
 
 QVector<Action> actionsFor(const Topology &t, const QString &nodeId);

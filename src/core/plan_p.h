@@ -94,6 +94,12 @@ void formatActions(const Topology &t, const Node &n, QVector<Action> &out);
 inline QString inUseReasonFor(const Topology &t, const Node &n) { return inUseReasons(t, n).value(0); }
 
 // plan_zpool.cpp
+QStringList poolCandidates(const Topology &t);
+const Node *candidateDevice(const Topology &t, const QString &choice);
+
+// plan_vdev.cpp
+void planVdev(const Topology &t, const Node &n, const QString &op, const QJsonObject &params, Plan &p);
+void vdevActions(const Topology &t, const QString &nodeId, QVector<Action> &out);
 void planPoolExport(const Topology &t, const Node &pool, const PlanContext &ctx, Plan &p);
 void planPoolDestroy(const Topology &t, const Node &pool, const PlanContext &ctx, Plan &p);
 void planPoolRename(const Topology &t, const Node &pool, const QJsonObject &params, const PlanContext &ctx, Plan &p);

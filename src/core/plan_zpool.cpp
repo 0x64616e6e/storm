@@ -202,7 +202,17 @@ void planPoolImport(const Topology &t, const Node &n, const QJsonObject &params,
 // ---- Create ----------------------------------------------------------------
 
 // Providers a new pool could be built from: whole, idle, and big enough.
-static QStringList poolCandidates(const Topology &t)
+// The provider a candidate choice ("ada4 — 931 GiB, ...") names; null if it is not one a pool can use.
+const Node *candidateDevice(const Topology &t, const QString &choice)
+{
+    const QString dev = choice.section(QStringLiteral(" — "), 0, 0);
+    for (const char *kind : {"disk", "partition", "geom"})
+        if (const Node *n = t.node(QString(kind) + QLatin1Char(':') + dev))
+            return hasTable(*n) ? nullptr : n;
+    return nullptr;
+}
+
+QStringList poolCandidates(const Topology &t)
 {
     QStringList out;
     for (const Node &n : t.nodes()) {

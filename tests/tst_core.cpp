@@ -1271,8 +1271,132 @@ private slots:
 
         QStringList ops;
         for (const Action &a : actionsFor(t, "pool:scratch"))
-            ops << a.op + (a.advanced ? "(advanced)" : "");
+            if (a.op.startsWith("zpool."))
+                ops << a.op + (a.advanced ? "(advanced)" : "");
         QCOMPARE(ops, QStringList({"zpool.scrub", "zpool.export", "zpool.rename", "zpool.destroy(advanced)"}));
+    }
+
+    void poolDevices()
+    {
+        // Edits the captured `zpool status` JSON: marks tank's second mirror half faulted, and gives tank a log device.
+        auto withStatus = [](bool secondHalfFaulted, bool withLog) {
+            RawInputs in = inputs();
+            QJsonObject root = QJsonDocument::fromJson(in.zpoolStatusJson).object();
+            QJsonObject pools = root["pools"].toObject(), tank = pools["tank"].toObject();
+            QJsonObject vdevs = tank["vdevs"].toObject(), top = vdevs["tank"].toObject();
+            QJsonObject groups = top["vdevs"].toObject(), mirror = groups["mirror-0"].toObject(), leaves = mirror["vdevs"].toObject();
+            if (secondHalfFaulted) {
+                QJsonObject half = leaves["ada1p3"].toObject();
+                half["state"] = "FAULTED";
+                leaves["ada1p3"] = half;
+            }
+            mirror["vdevs"] = leaves;
+            groups["mirror-0"] = mirror;
+            top["vdevs"] = groups;
+            vdevs["tank"] = top;
+            tank["vdevs"] = vdevs;
+            if (withLog)
+                tank["logs"] = QJsonObject{{"slog", QJsonObject{{"name", "slog"}, {"vdev_type", "disk"}, {"guid", "301"}, {"path", "/dev/nope"}, {"state", "ONLINE"}}}};
+            pools["tank"] = tank;
+            root["pools"] = pools;
+            in.zpoolStatusJson = QJsonDocument(root).toJson();
+            return in;
+        };
+        const Topology t = buildTopology(inputs());
+        auto argv = [](const Topology &topo, const QString &op, const QString &node, const QJsonObject &params = {}) {
+            const Plan p = makePlan(topo, op, node, params, PlanContext());
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps.last().argv;
+        };
+        auto ops = [](const Topology &topo, const QString &node) {
+            QStringList l;
+            for (const Action &a : actionsFor(topo, node))
+                if (a.op.startsWith("vdev."))
+                    l << a.op + (a.advanced ? "(advanced)" : "") + (a.enabled ? "" : "!");
+            return l;
+        };
+        const QString half = "vdev:tank/101", other = "vdev:tank/102", lone = "vdev:scratch/201";
+
+        // A healthy mirror half: devices are named to zpool by guid.
+        QCOMPARE(ops(t, half), QStringList({"vdev.clear!", "vdev.offline", "vdev.replace", "vdev.attach", "vdev.detach(advanced)"}));
+        QCOMPARE(argv(t, "vdev.offline", half), QStringList({"zpool", "offline", "tank", "101"}));
+        QCOMPARE(argv(t, "vdev.detach", half), QStringList({"zpool", "detach", "tank", "101"}));
+        QVERIFY(!makePlan(t, "vdev.detach", half, {}, PlanContext()).warnings.filter("no redundancy any more").isEmpty());
+        QCOMPARE(argv(t, "vdev.clear", other), QStringList({"zpool", "clear", "tank", "102"}));  // it has checksum errors
+        QCOMPARE(argv(t, "vdev.clear", "pool:tank"), QStringList({"zpool", "clear", "tank"}));
+        QVERIFY(argv(t, "vdev.online", half)[0].contains("already online"));
+        QVERIFY(argv(t, "vdev.offline", "vdev:tank/100")[0].contains("not a whole group"));
+
+        // With the other half faulted, this one is the last copy: it cannot be taken away.
+        const Topology degraded = buildTopology(withStatus(true, false));
+        QVERIFY2(argv(degraded, "vdev.offline", half)[0].contains("the pool's data would be unavailable"), qPrintable(argv(degraded, "vdev.offline", half)[0]));
+        QVERIFY(argv(degraded, "vdev.detach", half)[0].contains("BLOCKED"));
+        QCOMPARE(argv(degraded, "vdev.online", other), QStringList({"zpool", "online", "tank", "102"}));
+        QVERIFY(ops(degraded, other).contains("vdev.online") && !ops(degraded, other).contains("vdev.offline"));
+        QVERIFY(ops(degraded, half).contains("vdev.offline!"));
+
+        // A lone device has nothing to fall back on, but it can be given a mirror.
+        QVERIFY(argv(t, "vdev.offline", lone)[0].contains("no redundancy to fall back on"));
+        QVERIFY(argv(t, "vdev.detach", lone)[0].contains("Only a member of a mirror"));
+        QString ada4;
+        for (const Action &a : actionsFor(t, lone))
+            if (a.op == "vdev.attach") {
+                QCOMPARE(a.title, QString("Mirror this device"));
+                QCOMPARE(a.params[0].choices.size(), 1);  // only ada4 is idle and large enough
+                ada4 = a.params[0].choices.first();
+            }
+        QVERIFY(ada4.startsWith("ada4 "));
+        Plan p = makePlan(t, "vdev.attach", lone, {{"device", ada4}}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "attach", "scratch", "201", "/dev/ada4"}));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("ada4"));  // serial suffix of the device that gets overwritten
+        QVERIFY(p.fingerprints.contains("disk:ada4") && p.locks.contains("pool:scratch") && p.locks.contains("disk:ada4"));
+
+        // Replace: the new device must be large enough; existing data on it means -f, and the plan says what is there.
+        QCOMPARE(argv(t, "vdev.replace", half, {{"device", ada4}}), QStringList({"zpool", "replace", "tank", "101", "/dev/ada4"}));
+        QVERIFY(argv(t, "vdev.replace", half, {{"device", "da0s1 — small"}})[0].contains("is smaller than the device it would stand in for"));
+        QVERIFY(argv(t, "vdev.replace", half, {{"device", "ada0p1 — mounted"}})[0].contains("Unmount /boot/efi"));
+        QVERIFY(argv(t, "vdev.replace", half, {{"device", ""}})[0].contains("Choose the device"));
+        RawInputs used = inputs();
+        used.fstyp.insert("ada4", "ufs");
+        QCOMPARE(argv(buildTopology(used), "vdev.replace", half, {{"device", ada4}}), QStringList({"zpool", "replace", "-f", "tank", "101", "/dev/ada4"}));
+        QVERIFY(argv(t, "vdev.attach", "vdev:tank/100", {{"device", ada4}})[0].contains("not a group"));
+
+        // Adding devices: data must match the pool's existing protection.
+        auto add = [&](const QString &pool, const QString &role, const QString &layout, const QStringList &devs) {
+            QJsonArray chosen;
+            for (const QString &d : devs)
+                chosen.append(d + " — x");
+            return makePlan(t, "vdev.add", "pool:" + pool, {{"role", role}, {"layout", layout}, {"devices", chosen}}, PlanContext());
+        };
+        p = add("tank", "more storage (data)", "mirror", {"ada4", "ada1p2"});
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "add", "-f", "tank", "mirror", "/dev/ada4", "/dev/ada1p2"}));  // ada1p2 is typed as swap
+        QCOMPARE(p.confirmToken, QString("tank"));
+        QCOMPARE(p.affected, QStringList({"ada4", "ada1p2"}));
+        QVERIFY(!p.warnings.filter("cannot be removed again").isEmpty());
+        QVERIFY2(add("tank", "more storage (data)", "single", {"ada4"}).blockers.join(' ').contains("stores its data on mirror vdevs"), "lone disk into a mirror pool");
+        QCOMPARE(add("scratch", "more storage (data)", "single", {"ada4"}).steps[0].argv, QStringList({"zpool", "add", "scratch", "/dev/ada4"}));
+        p = add("tank", "log (separate intent log)", "single", {"ada4"});
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "add", "tank", "log", "/dev/ada4"}));
+        QVERIFY(!p.warnings.filter("unmirrored log device").isEmpty());
+        QCOMPARE(add("tank", "spare (hot spare)", "single", {"ada4"}).steps[0].argv, QStringList({"zpool", "add", "tank", "spare", "/dev/ada4"}));
+        QVERIFY(!add("tank", "special (metadata)", "single", {"ada4"}).warnings.filter("loses the whole pool").isEmpty());
+        QVERIFY(add("tank", "cache (L2ARC)", "mirror", {"ada4", "ada1p2"}).blockers.join(' ').contains("always added singly"));
+        QVERIFY(add("tank", "log (separate intent log)", "raidz1", {"ada4", "ada1p2", "ada1p1"}).blockers.join(' ').contains("not raidz"));
+        QVERIFY(add("tank", "more storage (data)", "mirror", {"ada4"}).blockers.join(' ').contains("needs at least 2"));
+        QVERIFY(add("tank", "more storage (data)", "mirror", {"ada4", "ada4"}).blockers.join(' ').contains("listed twice"));
+        QVERIFY(add("tank", "more storage (data)", "mirror", {"ada4", "ada0p3"}).blockers.join(' ').contains("ZFS pool 'tank'"));
+        QVERIFY(add("tank", "nonsense", "mirror", {"ada4", "ada1p2"}).blockers.join(' ').contains("Choose what the devices are for"));
+
+        // Log, cache and spare devices can be removed; data devices cannot.
+        const Topology logged = buildTopology(withStatus(false, true));
+        QCOMPARE(logged.node("vdev:tank/301")->str("class"), QString("logs"));
+        QCOMPARE(argv(logged, "vdev.remove", "vdev:tank/301"), QStringList({"zpool", "remove", "tank", "301"}));
+        QVERIFY(ops(logged, "vdev:tank/301").contains("vdev.remove"));
+        QVERIFY(argv(t, "vdev.remove", half)[0].contains("Only cache, log and spare devices"));
+        QVERIFY(argv(t, "vdev.rewire", half)[0].contains("Unknown operation"));
+        QVERIFY(ops(t, "pool:tank").contains("vdev.add") && ops(t, "pool:tank").contains("vdev.clear"));
     }
 
     void poolImport()

@@ -423,13 +423,18 @@ struct Builder {
                         t.link(lower, byRef.value(p.id),
                                c.name == "PART" ? "partition" : c.name.toLower());
                     // Software RAID classes report each member's state, and how far a rebuild has got.
-                    if (c.name == "MIRROR" || c.name == "STRIPE" || c.name == "CONCAT" || c.name == "RAID3")
+                    if (c.name == "MIRROR" || c.name == "STRIPE" || c.name == "CONCAT" || c.name == "RAID3" || c.name == "MULTIPATH")
                         for (const GeomProvider &p : g.providers) {
                             const QString id = byRef.value(p.id);
                             QJsonArray members = t.node(id)->attrs.value("components").toArray();
                             members.append(QJsonObject{{"name", t.node(lower)->name}, {"state", con.config.value("State")},
                                                        {"synchronized", con.config.value("Synchronized")}});
                             t.setAttr(id, "components", members);
+                            // A multipath member is one route to a device, not a device of its own.
+                            if (c.name == "MULTIPATH") {
+                                t.setAttr(lower, "multipath", p.name);
+                                t.setAttr(lower, "pathState", con.config.value("State"));
+                            }
                         }
                 }
             }

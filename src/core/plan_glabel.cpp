@@ -37,6 +37,10 @@ QString labelObstacle(const Topology &t, const Node &n)
     if (hasTable(n))
         return QStringLiteral("%1 holds a partition table, and a GPT keeps its backup copy in the last sector, exactly where a label is stored. "
                               "Label its partitions instead.").arg(n.name);
+    // What is using the device right now is the more direct answer than what happens to be stored on it.
+    const QString busy = inUseReasons(t, n).value(0);
+    if (!busy.isEmpty())
+        return busy;
     const QString content = contentOf(t, n.id);
     if (!content.isEmpty())
         return QStringLiteral("%1 already contains %2, which may be using its last sector. Label a device first, then create the "

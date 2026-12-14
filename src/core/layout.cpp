@@ -99,7 +99,16 @@ QVector<Warning> topologyWarnings(const Topology &t)
         } else if (n.kind == "geom" && n.attrs.contains("components")) {
             // A GEOM mirror, stripe or concat: its own state, and any member still being rebuilt.
             const QString state = n.str("geom.state");
-            if (state == "DEGRADED")
+            if (n.str("class") == "MULTIPATH") {
+                // Several routes to one device: losing one costs resilience, losing all costs the device.
+                if (state == "BROKEN")
+                    w.push_back({n.id, "critical", QStringLiteral("%1 has no working path left").arg(n.name)});
+                else if (state == "DEGRADED")
+                    w.push_back({n.id, "warning", QStringLiteral("%1 has lost a path; it keeps working on the remaining one(s)").arg(n.name)});
+                for (const QJsonValue &c : n.attrs.value("components").toArray())
+                    if (c.toObject().value("state").toString() == "FAIL")
+                        w.push_back({n.id, "warning", QStringLiteral("%1: the path through %2 has failed").arg(n.name, c.toObject().value("name").toString())});
+            } else if (state == "DEGRADED")
                 w.push_back({n.id, "critical", QStringLiteral("%1 is degraded: a member is missing or out of date, so it has less redundancy than it should").arg(n.name)});
             else if (!state.isEmpty() && state != "COMPLETE" && state != "UP")
                 w.push_back({n.id, "warning", QStringLiteral("%1 is in state %2").arg(n.name, state)});

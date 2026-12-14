@@ -1854,6 +1854,110 @@ private slots:
         QVERIFY(ops(t, "disk:ada4").isEmpty());
     }
 
+    void multipath()
+    {
+        // ada2 and ada3 as two paths to one device, instead of two halves of a mirror.
+        auto with = [](const QString &stateOfAda3, const QString &overall) {
+            RawInputs in = inputs();
+            in.geomXml.replace("<name>MIRROR</name>", "<name>MULTIPATH</name>");
+            in.geomXml.replace("mirror/gm0", "multipath/mp0");
+            in.geomXml.replace("<name>gm0</name>", "<name>mp0</name>");
+            in.geomXml.replace("<config><State>COMPLETE</State></config>", "<config><Mode>Active/Passive</Mode><State>" + overall + "</State></config>");
+            in.geomXml.replace("<provider ref=\"p_ada2\"/><mode>r1w1e1</mode></consumer>",
+                               "<provider ref=\"p_ada2\"/><mode>r1w1e1</mode><config><State>ACTIVE</State></config></consumer>");
+            in.geomXml.replace("<provider ref=\"p_ada3\"/><mode>r1w1e1</mode></consumer>",
+                               "<provider ref=\"p_ada3\"/><mode>r1w1e1</mode><config><State>" + stateOfAda3 + "</State></config></consumer>");
+            return buildTopology(in);
+        };
+        auto command = [](const Topology &topo, const QString &op, const QString &path = {}) {
+            const Plan p = makePlan(topo, op, "geom:multipath/mp0", {{"path", path}}, PlanContext());
+            return p.steps.isEmpty() ? "BLOCKED: " + p.blockers.join(' ') : p.steps[0].argv.join(' ');
+        };
+        const Topology healthy = with("PASSIVE", "OPTIMAL");
+        // The member disks know they are paths, so that they are not shown or handled as separate disks.
+        QCOMPARE(healthy.node("disk:ada2")->str("multipath"), QString("multipath/mp0"));
+        QCOMPARE(healthy.node("disk:ada3")->str("pathState"), QString("PASSIVE"));
+        QCOMPARE(healthy.node("geom:multipath/mp0")->str("geom.mode"), QString("Active/Passive"));
+        for (const Warning &w : topologyWarnings(healthy))
+            QVERIFY2(w.nodeId != "geom:multipath/mp0", qPrintable(w.text));
+
+        QCOMPARE(command(healthy, "gmultipath.fail", "ada3"), QString("gmultipath fail mp0 ada3"));
+        QCOMPARE(command(healthy, "gmultipath.rotate"), QString("gmultipath rotate mp0"));
+        QVERIFY(command(healthy, "gmultipath.restore", "ada3").contains("not marked as failed (state: PASSIVE)"));
+        QVERIFY(command(healthy, "gmultipath.fail", "ada9").contains("Choose one of the device's paths: ada2, ada3"));
+
+        // With one path failed, the other is all there is.
+        const Topology degraded = with("FAIL", "DEGRADED");
+        QStringList notes;
+        for (const Warning &w : topologyWarnings(degraded))
+            if (w.nodeId == "geom:multipath/mp0")
+                notes << w.severity + ": " + w.text;
+        QVERIFY2(notes.filter("warning: multipath/mp0 has lost a path").size() == 1 && notes.filter("the path through ada3 has failed").size() == 1,
+                 qPrintable(notes.join(" | ")));
+        QVERIFY(command(degraded, "gmultipath.fail", "ada2").contains("only working path"));
+        QVERIFY(command(degraded, "gmultipath.fail", "ada3").contains("already marked as failed"));
+        QVERIFY(command(degraded, "gmultipath.rotate").contains("no other working path"));
+        QCOMPARE(command(degraded, "gmultipath.restore", "ada3"), QString("gmultipath restore mp0 ada3"));
+        bool broken = false;
+        for (const Warning &w : topologyWarnings(with("FAIL", "BROKEN")))
+            broken = broken || (w.severity == "critical" && w.text.contains("no working path left"));
+        QVERIFY(broken);
+
+        auto ops = [](const Topology &topo) {
+            QStringList l;
+            for (const Action &a : actionsFor(topo, "geom:multipath/mp0"))
+                if (a.op.startsWith("gmultipath."))
+                    l << a.op + (a.enabled ? "" : "!");
+            return l;
+        };
+        QCOMPARE(ops(healthy), QStringList({"gmultipath.fail", "gmultipath.restore!", "gmultipath.rotate"}));
+        QCOMPARE(ops(degraded), QStringList({"gmultipath.fail!", "gmultipath.restore", "gmultipath.rotate!"}));
+        QVERIFY(!makePlan(healthy, "gmultipath.fail", "disk:ada2", {{"path", "ada2"}}, PlanContext()).executable());
+    }
+
+    // Whatever a provider is part of, an operation that would overwrite it is refused and names what is using it.
+    void destructiveOperationsNameTheConsumer()
+    {
+        RawInputs in = inputs();
+        in.fstyp.insert("ada4", "geli");
+        in.geomXml.replace("</mesh>", "<class id=\"k9\"><name>ELI</name><geom id=\"ge\"><name>ada4.eli</name><rank>2</rank><config></config>"
+                                      + consumer("p_ada4") + provider("p_ada4eli", "ada4.eli", 1024000016896LL, "") + "</geom></class></mesh>");
+        const Topology t = buildTopology(in);
+        struct Case {
+            QString node, expect;
+        };
+        // A gmirror member, an unlocked GELI device's backing disk, a pool member, a swap partition, a mounted partition.
+        const QVector<Case> cases{{"disk:ada2", "mirror/gm0 (GEOM MIRROR)"}, {"disk:ada4", "ada4.eli (GEOM ELI)"},
+                                  {"partition:ada0p3", "ZFS pool 'tank'"}, {"partition:ada0p2", "swap on ada0p2"},
+                                  {"partition:ada0p1", "Unmount /boot/efi"}};
+        const QVector<QPair<QString, QJsonObject>> operations{
+            {"format.ufs", {}}, {"format.msdosfs", {}}, {"format.ext", {}}, {"format.ntfs", {}}, {"format.exfat", {}},
+            {"swap.on", {}}, {"trim.device", {}}, {"gpart.create", {{"scheme", "GPT"}}}, {"gpart.delete", {}},
+            {"geli.init", {}}, {"glabel.label", {{"name", "x"}}}};
+        for (const Case &c : cases) {
+            for (const auto &op : operations) {
+                if (op.first == "gpart.delete" && !c.node.startsWith("partition:"))
+                    continue;
+                if (op.first == "gpart.create" && c.node.startsWith("partition:"))
+                    continue;  // not offered on ordinary partitions
+                if (op.first == "swap.on" && c.node == "partition:ada0p2")
+                    continue;  // "already in use as swap" is the more direct answer there
+                if (op.first == "geli.init" && c.node == "disk:ada4")
+                    continue;  // "already set up for GELI" comes first
+                const Plan p = makePlan(t, op.first, c.node, op.second, PlanContext());
+                QVERIFY2(p.steps.isEmpty() && p.blockers.join(' ').contains(c.expect),
+                         qPrintable(QStringLiteral("%1 on %2: %3").arg(op.first, c.node, p.steps.isEmpty() ? p.blockers.join(' ') : "EXECUTABLE")));
+            }
+            // The same devices cannot be handed to a new pool or array either.
+            const QString dev = c.node.section(':', 1);
+            const QJsonArray pair{dev + " — x", "da0s1 — x"};
+            const Plan pool = makePlan(t, "zpool.create", "meta:discovery", {{"name", "p"}, {"layout", "mirror"}, {"devices", pair}}, PlanContext());
+            QVERIFY2(pool.steps.isEmpty() && pool.blockers.join(' ').contains(c.expect), qPrintable("zpool.create with " + dev + ": " + pool.blockers.join(' ')));
+            const Plan array = makePlan(t, "graid.create", "meta:discovery", {{"kind", "mirror"}, {"name", "a"}, {"devices", pair}}, PlanContext());
+            QVERIFY2(array.steps.isEmpty() && array.blockers.join(' ').contains(c.expect), qPrintable("graid.create with " + dev + ": " + array.blockers.join(' ')));
+        }
+    }
+
     void datasetProperties()
     {
         const Topology t = buildTopology(inputs());

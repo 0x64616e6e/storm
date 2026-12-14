@@ -544,7 +544,22 @@ void MainWindow::rebuildTree()
     section("Overview", "overview:");
     QStandardItem *phys = section("Physical storage", "section:physical");
     for (const QString &d : t.ofKind("disk"))
-        addPhysical(phys, d, 0);
+        if (t.node(d)->str("multipath").isEmpty())  // a path of a multipath device is listed under that device
+            addPhysical(phys, d, 0);
+    // A multipath device is one disk reached several ways: show it once, with its paths below it.
+    for (const Node &n : t.nodes()) {
+        if (n.kind != "geom" || n.str("class") != "MULTIPATH")
+            continue;
+        addPhysical(phys, n.id, 0);
+        QStandardItem *device = phys->child(phys->rowCount() - 1);
+        device->setText(QStringLiteral("%1 — %2, %3 paths").arg(n.name, humanSize(n.num("size"))).arg(t.below(n.id).size()));
+        for (const QString &b : t.below(n.id)) {
+            QStandardItem *path = makeItem(b);
+            const QString state = t.node(b)->str("pathState");
+            path->setText(QStringLiteral("path: %1%2").arg(t.node(b)->name, state.isEmpty() ? QString() : " — " + state));
+            device->appendRow(path);
+        }
+    }
     QStandardItem *zfs = section("ZFS", "section:zfs");
     for (const QString &p : t.ofKind("pool")) {
         QStandardItem *pool = makeItem(p);
@@ -887,7 +902,7 @@ void MainWindow::showHealth(const Node &n)
         html += "</table>";
     } else if (n.kind == "geom" && n.attrs.contains("components")) {
         const QString st = n.str("geom.state");
-        html += QStringLiteral("<h3 style='color:%1'>%2</h3><table>").arg(st == "COMPLETE" || st == "UP" ? kGreen : st.isEmpty() ? kAmber : kRed,
+        html += QStringLiteral("<h3 style='color:%1'>%2</h3><table>").arg(st == "COMPLETE" || st == "UP" || st == "OPTIMAL" ? kGreen : st.isEmpty() ? kAmber : kRed,
                                                                          esc(st.isEmpty() ? QStringLiteral("State not reported") : st));
         for (const QJsonValue &c : n.attrs.value("components").toArray()) {
             const QJsonObject member = c.toObject();

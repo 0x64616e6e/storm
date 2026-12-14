@@ -157,6 +157,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         bootActions(t, *n, out);
         glabelActions(t, *n, out);
         geliActions(t, *n, out);
+        multipathActions(t, *n, out);
         const QStringList entries = fstabOf(t, nodeId);
         const QString content = contentOf(t, nodeId);
         if (entries.isEmpty() && (!content.isEmpty() || !n->attrs.value("table").isObject())) {
@@ -233,6 +234,7 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "zfs.destroy") planDatasetDestroy(t, *n, ctx, p);
     else if (op.startsWith("glabel.")) planGlabel(t, *n, op, params, p);
     else if (op.startsWith("geli.")) planGeli(t, *n, op, params, p);
+    else if (op.startsWith("gmultipath.")) planMultipath(t, *n, op, params, p);
     else if (op == "graid.create") planRaidCreate(t, params, p);
     else if (op == "graid.destroy" || op.startsWith("gmirror.")) planRaid(t, *n, op, params, p);
     else if (op.startsWith("vdev.")) planVdev(t, *n, op, params, p);

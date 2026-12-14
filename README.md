@@ -49,7 +49,7 @@ then limited and commands fail with permission errors):
 | `src/core/collect.*` | Reads those raw inputs from the running system |
 | `src/core/layout.*` | Partition layout with free space, alignment, topology warnings |
 | `src/core/plan.*` | Plan format, action list, dispatch, revalidation |
-| `src/core/plan_*.cpp` | The operations, one file per area: mount and fstab, ZFS, partitions, filesystems, maintenance, TRIM, devices, boot, ZFS pools, their devices and upkeep, datasets, properties and snapshots, GEOM labels, GELI, GEOM arrays |
+| `src/core/plan_*.cpp` | The operations, one file per area: mount and fstab, ZFS, partitions, filesystems, maintenance, TRIM, devices, boot, ZFS pools, their devices and upkeep, datasets, properties and snapshots, GEOM labels, GELI, GEOM arrays, multipath |
 | `src/core/ext.*` | Which ext2/3/4 feature flags FreeBSD's driver accepts, from the kernel source |
 | `src/core/holders.*` | What is using a mounted filesystem: processes, memory disks, jails, NFS exports |
 | `src/core/fstab.*` | `/etc/fstab` as an editable document that preserves untouched lines |
@@ -103,7 +103,8 @@ Operations:
 - **GEOM labels:** give a device a glabel label, rename it, remove it.
 - **GELI encryption:** set up a device, unlock and lock it, destroy its keys.
 - **GEOM arrays:** create a gmirror, gstripe or gconcat and destroy it; add,
-  remove and rebuild mirror members; forget missing ones.
+  remove and rebuild mirror members; forget missing ones. A multipath device is
+  shown as one disk with its paths, which can be failed, restored and switched.
 - **TRIM:** discard a whole provider, a free region of a partition table, or
   the free space inside UFS.
 - **Devices:** look for new ones, re-read size, spin down and up, eject.
@@ -123,7 +124,7 @@ Operations:
 The GUI can cancel jobs and browse the audit history.
 
 Not implemented yet:
-changing a GELI passphrase and unlocking at boot, GEOM multipath and RAID3,
+changing a GELI passphrase and unlocking at boot, creating multipath devices,
 whole-device sanitize, UEFI loader management and
 write-cache control.
 

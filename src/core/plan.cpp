@@ -105,6 +105,11 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
     auto fstabRemoveAction = [&](const QString &entryId) {
         const Node *e = t.node(entryId);
         const QString why = fstabRemoveObstacle(*e);
+        QVector<ParamSpec> change;
+        if (e->str("fstype") != "swap")
+            change.push_back({"mountpoint", "Mount point (existing directory)", "string", e->str("mountpoint")});
+        change.push_back({"options", "Mount options", "string", e->str("options")});
+        out.push_back({"fstab.change", entryId, QStringLiteral("Change the /etc/fstab entry for %1").arg(e->name), true, {}, change});
         out.push_back({"fstab.remove", entryId, QStringLiteral("Remove %1 from /etc/fstab").arg(e->name), why.isEmpty(), why, {}});
     };
     auto unmountAction = [&](const QString &mountId) {
@@ -258,6 +263,8 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "fs.label") planFsLabel(t, *n, params, p);
     else if (op == "ufs.grow") planUfsGrow(t, *n, p);
     else if (op == "gpart.bootcode") planBootcode(t, *n, params, p);
+    else if (op == "efi.loader") planEfiLoader(t, *n, params, p);
+    else if (op == "zpool.bootcode") planPoolBootcode(t, *n, p);
     else if (op == "gpart.attribute") planPartitionAttribute(t, *n, params, p);
     else if (op == "cam.rescan") planCamRescan(p);
     else if (op == "cam.reprobe") planCamReprobe(*n, p);
@@ -273,6 +280,7 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "swap.off") planSwapOff(t, *n, p);
     else if (op == "fstab.add") planFstabAdd(t, *n, params, ctx, p);
     else if (op == "fstab.remove") planFstabRemove(*n, p);
+    else if (op == "fstab.change") planFstabChange(t, *n, params, ctx, p);
     else {
         p.title = op;
         p.blockers << QStringLiteral("Unknown operation '%1'.").arg(op);

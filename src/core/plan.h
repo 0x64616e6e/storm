@@ -13,6 +13,13 @@ namespace storm {
 
 enum class Danger { Routine, Caution, Destructive };
 
+// Markers a step's argv may contain where the command itself writes or reads one of
+// stormd's saved files. stormd replaces them with a path inside its own backup
+// directory: a new file named after the step's `capture`, or the existing file
+// named by `stdinBackup`. A plan can never name a path of its own this way.
+inline const QString kSaveMarker = QStringLiteral("@STORM_SAVE_TO@");
+inline const QString kSavedMarker = QStringLiteral("@STORM_SAVED_FILE@");
+
 struct Step {
     QString description;
     QStringList argv;       // executed directly, never through a shell
@@ -99,6 +106,7 @@ struct PropertyInfo {
     bool editable = false;  // it can be set at all
     QStringList choices;    // the values it takes, when it is one of a fixed set
     QString hint;
+    QString defaultValue;   // what it is when never set, in `zfs get -p` form; empty when it has no fixed default
 };
 PropertyInfo datasetPropertyInfo(const QString &name);
 QStringList commonDatasetProperties();

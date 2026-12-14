@@ -70,6 +70,47 @@ QString removalObstacle(const Vdev &v)
     return {};
 }
 
+// Why a top-level device that holds pool data cannot be removed; empty when it can.
+// The rules are those of zpool-remove(8).
+QString dataRemovalObstacle(const Topology &t, const Vdev &v)
+{
+    const QString type = v.node->str("type");
+    if (type != "disk" && type != "file" && type != "mirror")
+        return QStringLiteral("ZFS can remove single devices and mirrors from a pool, not a %1 group.").arg(type);
+    qint64 othersFree = 0;
+    int others = 0;
+    for (const QString &id : t.below(v.pool->id)) {
+        const Node *o = t.node(id);
+        if (o->kind != "vdev")
+            continue;
+        const QString otype = o->str("type"), ocls = o->str("class");
+        if (otype.startsWith("raidz") || otype.startsWith("draid"))
+            return QStringLiteral("Pool %1 has a %2 group. ZFS cannot remove data devices from a pool that contains raidz or draid.")
+                .arg(v.poolName, o->str("label"));
+        if (ocls != "normal" && ocls != "special" && ocls != "dedup")
+            continue;
+        if (o->str("configured_ashift") != v.node->str("configured_ashift"))
+            return QStringLiteral("%1 uses a different sector size (ashift %2) from %3 (ashift %4). ZFS only removes data devices when all of them match.")
+                .arg(o->str("label"), o->str("configured_ashift"), v.node->str("label"), v.node->str("configured_ashift"));
+        if (o->id == v.node->id || ocls != v.cls)
+            continue;
+        ++others;
+        othersFree += o->num("total_space") - o->num("alloc_space");
+    }
+    if (others == 0)
+        return v.cls == "normal" ? QStringLiteral("%1 is the pool's only data device; there is nowhere to move its data.").arg(v.node->str("label"))
+                                 : QStringLiteral("%1 is the pool's only %2 device. Removing it is possible in ZFS but moves its contents onto the ordinary "
+                                                  "data devices; STORM does not do that.").arg(v.node->str("label"), v.cls);
+    if (!healthy(*v.node))
+        return QStringLiteral("%1 is not healthy (%2). Its data has to be readable to be moved; replace it instead.").arg(v.node->str("label"), v.node->str("state"));
+    if (!v.node->attrs.contains("alloc_space"))
+        return QStringLiteral("How much data is on %1 is not known.").arg(v.node->str("label"));
+    if (v.node->num("alloc_space") > othersFree)
+        return QStringLiteral("%1 holds %2, and the other devices have only %3 free.")
+            .arg(v.node->str("label"), humanSize(v.node->num("alloc_space")), humanSize(othersFree));
+    return {};
+}
+
 // Devices a pool could take: idle, whole, and at least as large as `atLeast`.
 QStringList candidatesOfSize(const Topology &t, qint64 atLeast)
 {
@@ -279,14 +320,32 @@ void planVdev(const Topology &t, const Node &n, const QString &op, const QJsonOb
         p.steps.push_back({"Detach the device", {"zpool", "detach", pool, guid}, false});
     } else if (op == "vdev.remove") {
         p.title = QStringLiteral("Remove %1 from pool %2").arg(label, pool);
-        if (v.cls != "cache" && v.cls != "l2cache" && v.cls != "logs" && v.cls != "log" && v.cls != "spares" && v.cls != "spare")
-            p.blockers << "Only cache, log and spare devices can be removed here. Devices that hold the pool's data cannot be taken out this way.";
-        else if (v.parent)
+        const bool aux = v.cls == "cache" || v.cls == "l2cache" || v.cls == "logs" || v.cls == "log" || v.cls == "spares" || v.cls == "spare";
+        if (v.parent) {
             p.blockers << QStringLiteral("%1 is part of %2; remove that group as a whole, or detach this device from it.").arg(label, v.parent->str("label"));
-        if (!p.blockers.isEmpty())
             return;
-        p.changes << QStringLiteral("Take the %1 device %2 out of the pool; no pool data is lost").arg(v.cls, label);
-        p.steps.push_back({"Remove the device", {"zpool", "remove", pool, guid}, false});
+        }
+        if (aux) {
+            p.changes << QStringLiteral("Take the %1 device %2 out of the pool; no pool data is lost").arg(v.cls, label);
+            p.steps.push_back({"Remove the device", {"zpool", "remove", pool, guid}, false});
+            return;
+        }
+        // A device that holds pool data: ZFS first copies what is on it to the rest of the pool.
+        const QString why = dataRemovalObstacle(t, v);
+        if (!why.isEmpty()) {
+            p.blockers << why;
+            return;
+        }
+        p.danger = Danger::Destructive;
+        p.confirmToken = pool;
+        p.facts.push_back({"Data on it now", humanSize(n.num("alloc_space"))});
+        p.changes << QStringLiteral("Copy the %1 stored on %2 onto the other devices of pool %3, then take it out of the pool")
+                         .arg(humanSize(n.num("alloc_space")), label, pool);
+        p.changes << QStringLiteral("The pool becomes smaller by %1").arg(humanSize(n.num("total_space")));
+        p.changes << "The copying runs in the background and can take hours; the pool stays usable, and its status shows the progress";
+        p.warnings << "The pool keeps a permanent table that redirects reads of the moved data. It costs a little memory for as long as the pool exists.";
+        p.warnings << QStringLiteral("Afterwards %1 is no longer part of the pool, and what is on it is not usable on its own.").arg(label);
+        p.steps.push_back({"Start removing the device", {"zpool", "remove", pool, guid}, false});
     } else if (op == "vdev.replace" || op == "vdev.attach") {
         const bool replace = op == "vdev.replace";
         p.title = replace ? QStringLiteral("Replace %1 in pool %2").arg(label, pool) : QStringLiteral("Attach a mirror device to %1 in pool %2").arg(label, pool);
@@ -342,8 +401,17 @@ void vdevActions(const Topology &t, const QString &nodeId, QVector<Action> &out)
         return;
     const bool errors = n->num("read_errors") + n->num("write_errors") + n->num("checksum_errors") > 0;
     out.push_back({"vdev.clear", n->id, "Clear error counters", errors, errors ? QString() : QStringLiteral("%1 has no errors recorded.").arg(n->str("label")), {}});
-    if (!v.leaf)
+    if (!v.leaf) {
+        // A whole mirror at the top of the pool can be taken out; raidz groups cannot.
+        if (!v.parent && n->str("type") == "mirror") {
+            const bool log = v.cls == "logs" || v.cls == "log";
+            const QString why = log ? QString() : dataRemovalObstacle(t, v);
+            Action remove{"vdev.remove", n->id, log ? "Remove from pool" : "Remove from pool (moves its data to the other devices)", why.isEmpty(), why, {}};
+            remove.advanced = !log;
+            out.push_back(remove);
+        }
         return;
+    }
     const bool aux = v.cls == "cache" || v.cls == "l2cache" || v.cls == "spares" || v.cls == "spare";
     const QString parentType = v.parent ? v.parent->str("type") : QString();
     if (healthy(*n)) {
@@ -364,8 +432,14 @@ void vdevActions(const Topology &t, const QString &nodeId, QVector<Action> &out)
         detach.advanced = true;
         out.push_back(detach);
     }
-    if (!v.parent && (aux || v.cls == "logs" || v.cls == "log"))
+    if (!v.parent && (aux || v.cls == "logs" || v.cls == "log")) {
         out.push_back({"vdev.remove", n->id, "Remove from pool", true, {}, {}});
+    } else if (!v.parent) {
+        const QString why = dataRemovalObstacle(t, v);
+        Action remove{"vdev.remove", n->id, "Remove from pool (moves its data to the other devices)", why.isEmpty(), why, {}};
+        remove.advanced = true;
+        out.push_back(remove);
+    }
 }
 
 }  // namespace planning

@@ -2,6 +2,7 @@
 
 #include "backend.h"
 
+#include <QHash>
 #include <QMainWindow>
 
 class PartitionMap;
@@ -13,6 +14,7 @@ class QSortFilterProxyModel;
 class QStackedWidget;
 class QStandardItem;
 class QStandardItemModel;
+class QSystemTrayIcon;
 class QTabWidget;
 class QTextBrowser;
 class QTreeView;
@@ -43,6 +45,9 @@ private:
     void renderPlan();
     void showJobs();
     void updateCancelButton();
+    void notify(const QString &title, const QString &text, bool good);
+    QHash<QString, QString> jobStates_;  // job id -> state when last shown, to notice a job ending
+    QSystemTrayIcon *tray_ = nullptr;
     void showHistory(const QJsonArray &records);
     void showWarnings();
     void startAction(const storm::Action &a, const QJsonObject &preset = {});

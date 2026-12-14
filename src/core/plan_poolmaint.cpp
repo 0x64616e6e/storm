@@ -182,7 +182,6 @@ void planPoolMaintenance(const Topology &t, const Node &pool, const QString &op,
 
 void poolMaintenanceActions(const Topology &t, const Node &pool, QVector<Action> &out)
 {
-    Q_UNUSED(t);
     if (pool.kind != "pool")
         return;
     const Scan scan = scanOf(pool);
@@ -200,6 +199,12 @@ void poolMaintenanceActions(const Topology &t, const Node &pool, QVector<Action>
                      {"autotrim", "autoexpand", "autoreplace", "failmode", "listsnapshots", "comment", "bootfs"}},
                     {"value", "New value (on/off for the auto… and listsnapshots properties; wait, continue or panic for failmode; "
                               "text for comment; a dataset or nothing for bootfs)", "string", ""}}});
+    {
+        const QString why = poolBootcodeObstacle(t, pool);
+        Action boot{"zpool.bootcode", pool.id, "Install BIOS boot code on all its disks", why.isEmpty(), why, {}};
+        boot.advanced = true;
+        out.push_back(boot);
+    }
     // ZFS says in the pool's status when features are available but not enabled.
     const bool upgradable = pool.str("status").contains("features are not enabled") || pool.str("status").contains("zpool upgrade");
     Action upgrade{"zpool.upgrade", pool.id, "Enable all supported features (upgrade)", upgradable,

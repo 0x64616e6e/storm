@@ -108,6 +108,30 @@ bool Fstab::add(const FstabEntry &e, QString *error)
     return true;
 }
 
+bool Fstab::replaceLine(const QString &raw, const FstabEntry &e, QString *error)
+{
+    int found = -1, count = 0;
+    for (int i = 0; i < lines_.size(); ++i)
+        if (lines_[i].raw == raw) {
+            found = i;
+            ++count;
+        }
+    if (count != 1) {
+        *error = count == 0 ? QStringLiteral("the entry is no longer in /etc/fstab; it was changed by something else")
+                            : QStringLiteral("the entry appears more than once in /etc/fstab; edit the file by hand");
+        return false;
+    }
+    for (int i = 0; i < lines_.size(); ++i)
+        if (i != found && lines_[i].isEntry && !e.isSwap() && lines_[i].entry.mountpoint == e.mountpoint) {
+            *error = QStringLiteral("/etc/fstab already has an entry for %1").arg(e.mountpoint);
+            return false;
+        }
+    lines_[found].raw = format(e);
+    lines_[found].isEntry = true;
+    lines_[found].entry = e;
+    return true;
+}
+
 bool Fstab::removeLine(const QString &raw, QString *error)
 {
     int found = -1, count = 0;

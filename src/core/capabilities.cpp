@@ -51,6 +51,7 @@ QJsonArray detectCapabilities()
         {"geom.stripe", "GEOM stripe", {"gstripe"}, "geom_stripe", "Part of the FreeBSD base system", ""},
         {"geom.concat", "GEOM concat", {"gconcat"}, "geom_concat", "Part of the FreeBSD base system", ""},
         {"geom.multipath", "GEOM multipath", {"gmultipath"}, "geom_multipath", "Part of the FreeBSD base system", ""},
+        {"boot.efi", "UEFI loader", {"/boot/loader.efi"}, nullptr, "Part of the FreeBSD base system", "Copied onto the EFI system partition of machines that start through UEFI."},
         {"boot.bios", "BIOS boot code", {"/boot/pmbr", "/boot/gptboot", "/boot/gptzfsboot", "/boot/mbr", "/boot/boot0"}, nullptr,
          "Part of the FreeBSD base system", "For machines that start through BIOS; UEFI systems use a loader file on the EFI partition instead."},
     };

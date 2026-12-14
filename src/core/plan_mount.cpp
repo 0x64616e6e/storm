@@ -294,6 +294,55 @@ QString fstabRemoveObstacle(const Node &n)
     return n.str("mountpoint") == "/" ? QStringLiteral("The entry for the root filesystem cannot be removed here.") : QString();
 }
 
+// Changes where, or with which options, an existing entry mounts. The device and
+// filesystem type stay as they are; the line keeps its place in the file.
+void planFstabChange(const Topology &t, const Node &n, const QJsonObject &params, const PlanContext &ctx, Plan &p)
+{
+    p.title = QStringLiteral("Change the /etc/fstab entry for %1").arg(n.name);
+    p.danger = Danger::Caution;
+    p.locks << "file:/etc/fstab";
+    if (n.kind != "fstab") {
+        p.blockers << "Not an /etc/fstab entry.";
+        return;
+    }
+    const bool swap = n.str("fstype") == "swap";
+    const QString oldMp = n.str("mountpoint"), oldOptions = n.str("options");
+    const QString mp = swap ? oldMp : params.value("mountpoint").toString(oldMp).trimmed();
+    const QString options = params.value("options").toString(oldOptions).trimmed();
+    p.facts.push_back({"Entry", QStringLiteral("line %1: %2").arg(n.num("line")).arg(n.str("raw").simplified())});
+    static const QRegularExpression okPath(QStringLiteral("^/[^\\x00-\\x1f#]*$"));
+    static const QRegularExpression okOptions(QStringLiteral("^[A-Za-z0-9_=.:/+-]+(,[A-Za-z0-9_=.:/+-]+)*$"));
+    if (oldMp == "/" && mp != oldMp)
+        p.blockers << "The root filesystem's mount point cannot be changed.";
+    else if (!swap && (!okPath.match(mp).hasMatch() || mp.contains("/../") || mp.endsWith("/..")))
+        p.blockers << "The mount point must be an absolute path.";
+    else if (mp != oldMp && t.contains("fstab:" + mp))
+        p.blockers << QStringLiteral("/etc/fstab already has an entry for %1.").arg(mp);
+    else if (mp != oldMp && ctx.dirExists && !ctx.dirExists(mp))
+        p.blockers << QStringLiteral("%1 is not an existing directory. STORM does not create mount points.").arg(mp);
+    if (!okOptions.match(options).hasMatch())
+        p.blockers << "Mount options must be a comma-separated list such as rw,noatime.";
+    if (p.blockers.isEmpty() && mp == oldMp && options == oldOptions)
+        p.blockers << "Nothing would change.";
+    if (!p.blockers.isEmpty())
+        return;
+    FstabEntry e;
+    e.device = n.str("device");
+    e.mountpoint = mp;
+    e.fstype = n.str("fstype");
+    e.options = options;
+    e.dump = int(n.num("dump"));
+    e.pass = int(n.num("pass"));
+    const QString line = Fstab::format(e);
+    p.preview = QStringLiteral("/etc/fstab\n- %1\n+ %2").arg(n.str("raw"), line);
+    p.changes << QStringLiteral("Rewrite line %1 of /etc/fstab; nothing else in the file is touched").arg(n.num("line"));
+    p.changes << "This takes effect at the next boot. What is mounted now stays as it is until it is unmounted and mounted again";
+    p.changes << "A copy of the current /etc/fstab is saved by stormd first";
+    if (mp != oldMp && !mountsOf(t, n.id).isEmpty())
+        p.warnings << QStringLiteral("%1 is mounted now and stays there; the new mount point is used from the next boot.").arg(oldMp);
+    p.steps.push_back({"Change the entry in /etc/fstab", {}, true, {}, QJsonObject{{"action", "replace"}, {"line", n.str("raw")}, {"newLine", line}}});
+}
+
 void planFstabRemove(const Node &n, Plan &p)
 {
     p.title = QStringLiteral("Remove %1 from /etc/fstab").arg(n.name);

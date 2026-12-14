@@ -67,12 +67,29 @@ const Known *known(const QString &name)
 
 bool isPowerOfTwo(qint64 v) { return v > 0 && (v & (v - 1)) == 0; }
 
+// What a property is when nobody has ever set it, as `zfs get -p` prints it. From the
+// property table of OpenZFS (zfs_prop.c); mountpoint has no fixed default and is left out.
+QString defaultOf(const QString &name)
+{
+    static const QHash<QString, QString> table{
+        {"compression", "on"}, {"recordsize", "131072"}, {"atime", "on"}, {"quota", "0"}, {"refquota", "0"},
+        {"reservation", "0"}, {"refreservation", "0"}, {"readonly", "off"}, {"exec", "on"}, {"canmount", "on"},
+        {"sync", "standard"}, {"relatime", "off"}, {"setuid", "on"}, {"devices", "on"}, {"snapdir", "hidden"},
+        {"xattr", "sa"}, {"copies", "1"}, {"checksum", "on"}, {"dedup", "off"}, {"primarycache", "all"},
+        {"secondarycache", "all"}, {"logbias", "latency"}, {"redundant_metadata", "all"}, {"aclmode", "discard"},
+        {"aclinherit", "restricted"}, {"dnodesize", "legacy"}, {"special_small_blocks", "0"}, {"volmode", "default"},
+        {"sharenfs", "off"}, {"sharesmb", "off"},
+    };
+    return table.value(name);
+}
+
 }  // namespace
 
 PropertyInfo datasetPropertyInfo(const QString &name)
 {
     PropertyInfo info;
     info.name = name;
+    info.defaultValue = defaultOf(name);
     if (const Known *k = known(name)) {
         info.known = true;
         info.editable = k->kind != ReadOnly && k->kind != CreateOnly;

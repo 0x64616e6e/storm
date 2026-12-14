@@ -29,6 +29,9 @@ struct GeomClass {
 
 QVector<GeomClass> parseGeomXml(const QString &xml, QString *error = nullptr);
 
+// Pools listed by `zpool import`: [{pool, guid, state, status, action, config}].
+QVector<QJsonObject> parseZpoolImport(const QString &text);
+
 // device name -> transport ("SATA", "USB", ...), from `camcontrol devlist -v`.
 QHash<QString, QString> parseCamDevlist(const QString &text);
 // Best guess from the driver name alone; clearly weaker than CAM data.

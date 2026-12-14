@@ -55,7 +55,7 @@ struct Plan {
 };
 
 struct ParamSpec {
-    QString name, label, type;  // type: "string" | "bool" | "choice"
+    QString name, label, type;  // type: "string" | "bool" | "choice" | "multi" (several of the choices; value is an array)
     QJsonValue def;
     QStringList choices;        // for "choice"
 };

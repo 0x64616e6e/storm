@@ -1088,7 +1088,7 @@ private slots:
         };
         // Looking for new devices belongs to the system, not to one disk: it is offered on the overview.
         const QVector<Action> global = actionsFor(t, "overview:");
-        QCOMPARE(global.size(), 1);
+        QCOMPARE(global.size(), 2);  // rescan, and creating a pool
         QCOMPARE(global[0].op, QString("cam.rescan"));
         QCOMPARE(argv(t, global[0].op, global[0].target), QStringList({"camcontrol", "rescan", "all"}));
 
@@ -1212,6 +1212,200 @@ private slots:
         RawInputs beyond = inputs();
         beyond.geomXml.replace("<start>63</start><end>60125183</end>", "<start>63</start><end>70000000</end>");
         QVERIFY(warned(beyond, "da0s1 extends past the end of da0 (ends at sector 70000000, device has 60125184)"));
+    }
+
+    // ---- ZFS pools ----
+
+    void poolExportRenameDestroy()
+    {
+        const RawInputs in = inputs();
+        const Topology t = buildTopology(in);
+        PlanContext c = ctx();
+        QStringList busy;
+        c.holders = [&](const QString &mp) { return mp == "/scratch" ? busy : QStringList(); };
+
+        Plan p = makePlan(t, "zpool.export", "pool:scratch", {}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "export", "scratch"}));
+        QCOMPARE(p.danger, Danger::Caution);
+        busy << "tar (process 9, user root): 2 open files, writing";
+        QVERIFY(makePlan(t, "zpool.export", "pool:scratch", {}, c).blockers.join(' ').contains("/scratch: tar (process 9"));
+        busy.clear();
+
+        // Something from another device mounted inside the pool has to go first.
+        RawInputs nested = in;
+        nested.mounts.push_back({"/dev/da0s1", "/tank/stick", "msdosfs", {"rw"}, 1, 1, 0});
+        QVERIFY(makePlan(buildTopology(nested), "zpool.export", "pool:tank", {}, c).blockers.join(' ').contains("Unmount /tank/stick first"));
+        // The pool the system runs from cannot be exported, renamed or destroyed.
+        RawInputs root = in;
+        for (RawMount &m : root.mounts)
+            if (m.path == "/")
+                m.source = "tank";
+        const Topology rt = buildTopology(root);
+        for (const char *op : {"zpool.export", "zpool.rename", "zpool.destroy"}) {
+            const Plan q = makePlan(rt, op, "pool:tank", {{"name", "other"}}, c);
+            QVERIFY2(!q.executable() && q.blockers.join(' ').contains("root filesystem of the running system"), op);
+        }
+        for (const Action &a : actionsFor(rt, "pool:tank"))
+            if (a.op.startsWith("zpool.") && a.op != "zpool.scrub")
+                QVERIFY2(!a.enabled, qPrintable(a.op));
+
+        // Destroy: the pool's own name must be typed, and everything in it is listed.
+        p = makePlan(t, "zpool.destroy", "pool:tank", {}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("tank"));
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "destroy", "tank"}));
+        QVERIFY(!p.steps[0].cancelSafe);
+        for (const char *inside : {"tank", "tank/home", "tank/home/alice", "tank/home@monday", "tank/clone", "tank/legacy"})
+            QVERIFY2(p.affected.contains(inside), inside);
+        QVERIFY(!p.affected.contains("scratch"));
+
+        // Rename is export, then import by id under the new name.
+        p = makePlan(t, "zpool.rename", "pool:scratch", {{"name", "fast"}}, c);
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "export", "scratch"}));
+        QCOMPARE(p.steps[1].argv, QStringList({"zpool", "import", "2", "fast"}));  // guid from the fixture
+        for (const char *bad : {"", "1fast", "a b", "mirror2", "raidz", "log", "tank", "fast;reboot", "-f"})
+            QVERIFY2(!makePlan(t, "zpool.rename", "pool:scratch", {{"name", bad}}, c).executable(), bad);
+
+        QStringList ops;
+        for (const Action &a : actionsFor(t, "pool:scratch"))
+            ops << a.op + (a.advanced ? "(advanced)" : "");
+        QCOMPARE(ops, QStringList({"zpool.scrub", "zpool.export", "zpool.rename", "zpool.destroy(advanced)"}));
+    }
+
+    void poolImport()
+    {
+        RawInputs in = inputs();
+        in.zpoolImport =
+            "   pool: archive\n     id: 15451357997522795478\n  state: ONLINE\n action: The pool can be imported using its name or numeric identifier.\n"
+            " config:\n\n\tarchive     ONLINE\n\t  ada9      ONLINE\n\n"
+            "   pool: tank\n     id: 777\n  state: ONLINE\nstatus: The pool was last accessed by another system.\n"
+            " action: The pool can be imported using its name or numeric identifier and\n\tthe '-f' flag.\n"
+            "   see: https://openzfs.github.io/openzfs-docs/msg/ZFS-8000-EY\n config:\n\n\ttank        ONLINE\n\t  ada8      ONLINE\n\n"
+            "   pool: broken\n     id: 888\n  state: UNAVAIL\nstatus: One or more devices are missing from the system.\n"
+            " action: The pool cannot be imported. Attach the missing\n\tdevices and try again.\n config:\n\n\tbroken      UNAVAIL  insufficient replicas\n";
+        in.zpoolImportDestroyed = "   pool: old\n     id: 999\n  state: ONLINE (DESTROYED)\n action: The pool can be imported using its name or numeric identifier.\n config:\n\n\told  ONLINE\n";
+        const QVector<QJsonObject> parsed = parseZpoolImport(in.zpoolImport);
+        QCOMPARE(parsed.size(), 3);
+        QCOMPARE(parsed[0]["pool"].toString(), QString("archive"));
+        QCOMPARE(parsed[0]["guid"].toString(), QString("15451357997522795478"));
+        QVERIFY(parsed[0]["config"].toString().contains("ada9"));
+        QVERIFY(parsed[1]["action"].toString().endsWith("and the '-f' flag."));  // continuation lines are joined
+        QVERIFY(parseZpoolImport("no pools available to import\n").isEmpty());
+
+        const Topology t = buildTopology(in);
+        QCOMPARE(t.ofKind("importable").size(), 4);
+        auto argv = [&](const QString &id, const QJsonObject &params) {
+            const Plan p = makePlan(t, "zpool.import", "importable:" + id, params, ctx());
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps[0].argv;
+        };
+        const QString archive = "15451357997522795478";
+        QCOMPARE(argv(archive, {}), QStringList({"zpool", "import", archive}));
+        QCOMPARE(argv(archive, {{"name", "vault"}, {"altroot", "/mnt"}, {"readonly", true}}),
+                 QStringList({"zpool", "import", "-o", "readonly=on", "-R", "/mnt", archive, "vault"}));
+        QVERIFY(argv(archive, {{"altroot", "/nonexistent"}})[0].contains("not an existing directory"));
+        QVERIFY(argv(archive, {{"name", "scratch"}})[0].contains("already imported"));
+
+        // Same name as an imported pool, and last used elsewhere: both have to be dealt with explicitly.
+        QVERIFY(argv("777", {})[0].contains("Give this one a different name"));
+        QVERIFY(argv("777", {{"name", "tank2"}})[0].contains("last used by another system"));
+        QCOMPARE(argv("777", {{"name", "tank2"}, {"force", true}}), QStringList({"zpool", "import", "-f", "777", "tank2"}));
+        QVERIFY(!makePlan(t, "zpool.import", "importable:777", {{"name", "tank2"}, {"force", true}}, ctx()).warnings.filter("corrupts it").isEmpty());
+
+        QVERIFY(argv("888", {})[0].contains("is UNAVAIL and cannot be imported"));
+        // "ONLINE (DESTROYED)" is how zpool reports a destroyed pool; it needs -D.
+        const QStringList destroyed = argv("999", {});
+        QVERIFY2(destroyed.contains("BLOCKED") || destroyed == QStringList({"zpool", "import", "-D", "999"}), qPrintable(destroyed.join(' ')));
+        QCOMPARE(destroyed, QStringList({"zpool", "import", "-D", "999"}));
+    }
+
+    void poolCreate()
+    {
+        const RawInputs in = inputs();
+        const Topology t = buildTopology(in);
+        Action create;
+        for (const Action &a : actionsFor(t, "overview:"))
+            if (a.op == "zpool.create")
+                create = a;
+        QVERIFY(create.enabled);
+        const QStringList candidates = create.params[2].choices;
+        // Only whole, idle providers: not disks with a partition table, not pool or mirror members, not mounted or swap.
+        QStringList names;
+        for (const QString &c : candidates)
+            names << c.section(" — ", 0, 0);
+        names.sort();
+        QCOMPARE(names, QStringList({"ada1p1", "ada1p2", "ada4", "da0s1"}));
+        auto pick = [&](const QStringList &wanted) {
+            QJsonArray a;
+            for (const QString &w : wanted)
+                for (const QString &c : candidates)
+                    if (c.section(" — ", 0, 0) == w)
+                        a.append(c);
+            return a;
+        };
+        auto plan = [&](QJsonObject params) {
+            if (!params.contains("name")) params["name"] = "newpool";
+            if (!params.contains("layout")) params["layout"] = "mirror";
+            return makePlan(t, "zpool.create", "meta:discovery", params, ctx());
+        };
+
+        // A mirror of a blank disk and a used, smaller partition: allowed, forced, and said so.
+        Plan p = plan({{"devices", pick({"ada4", "da0s1"})}});
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("newpool"));
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "create", "-f", "-o", "ashift=12", "newpool", "mirror", "/dev/ada4", "/dev/da0s1"}));
+        QVERIFY(!p.warnings.filter("differ in size").isEmpty());
+        QCOMPARE(p.affected, QStringList({"ada4", "da0s1"}));
+        QVERIFY(p.fingerprints.contains("disk:da0") && p.locks.contains("disk:ada4") && p.locks.contains("disk:da0"));
+        // The devices are pinned: a different stick in the slot invalidates the reviewed plan.
+        RawInputs swapped = in;
+        swapped.geomXml.replace("USB123", "USB999");
+        QVERIFY(!validatePlan(p, buildTopology(swapped), ctx()).isEmpty());
+        QVERIFY(validatePlan(p, t, ctx()).isEmpty());
+
+        // A single blank disk: no force needed, but no redundancy either.
+        p = plan({{"layout", "single device or stripe (no redundancy)"}, {"devices", pick({"ada4"})}, {"mountpoint", "/data"}});
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "create", "-o", "ashift=12", "-m", "/data", "newpool", "/dev/ada4"}));
+        QVERIFY(!p.warnings.filter("no redundancy").isEmpty());
+        p = plan({{"layout", "single device or stripe (no redundancy)"}, {"devices", pick({"ada4"})}, {"ashift", "automatic"}});
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "create", "newpool", "/dev/ada4"}));
+        QVERIFY(!p.warnings.filter("cannot be changed after the pool is created").isEmpty());
+
+        // Two halves of a mirror on one physical disk protect against nothing.
+        p = plan({{"devices", pick({"ada1p1", "ada1p2"})}});
+        QVERIFY(p.executable() && !p.warnings.filter("on the physical disk ada1").isEmpty());
+
+        p = plan({{"layout", "striped mirrors (pairs)"}, {"devices", pick({"ada4", "da0s1", "ada1p1", "ada1p2"})}});
+        QCOMPARE(p.steps[0].argv.mid(5), QStringList({"newpool", "mirror", "/dev/ada4", "/dev/da0s1", "mirror", "/dev/ada1p1", "/dev/ada1p2"}));
+        p = plan({{"layout", "raidz2"}, {"devices", pick({"ada4", "da0s1", "ada1p1", "ada1p2"})}});
+        QCOMPARE(p.steps[0].argv.mid(5), QStringList({"newpool", "raidz2", "/dev/ada4", "/dev/da0s1", "/dev/ada1p1", "/dev/ada1p2"}));
+
+        auto why = [&](const QJsonObject &params) {
+            const Plan q = plan(params);
+            return q.steps.isEmpty() ? q.blockers.join(' ') : QString("<executable>");
+        };
+        QVERIFY(why({{"layout", "raidz1"}, {"devices", pick({"ada4", "da0s1"})}}).contains("needs at least 3 devices; 2 selected"));
+        QVERIFY(why({{"layout", "striped mirrors (pairs)"}, {"devices", pick({"ada4", "da0s1", "ada1p1"})}}).contains("at least 4"));
+        QVERIFY(why({{"devices", pick({"ada4"})}}).contains("needs at least 2"));
+        QVERIFY(why({{"devices", QJsonArray{"ada4 — x", "ada4 — y"}}}).contains("listed twice"));
+        QVERIFY(why({{"devices", QJsonArray{"ada4", "ada0p3"}}}).contains("ZFS pool 'tank'"));      // already a pool member
+        QVERIFY(why({{"devices", QJsonArray{"ada4", "ada0"}}}).contains("not a device a pool can be created on"));  // has a partition table
+        QVERIFY(why({{"devices", QJsonArray{"ada4", "nope"}}}).contains("not a device"));
+        QVERIFY(why({{"devices", pick({"ada4", "da0s1"})}, {"name", "tank"}}).contains("already imported"));
+        QVERIFY(why({{"devices", pick({"ada4", "da0s1"})}, {"name", "mirror"}}).contains("reserved"));
+        QVERIFY(why({{"devices", pick({"ada4", "da0s1"})}, {"layout", "raid5"}}).contains("Choose a layout"));
+        QVERIFY(why({{"devices", pick({"ada4", "da0s1"})}, {"mountpoint", "relative"}}).contains("absolute path"));
+        QVERIFY(why({{"devices", pick({"ada4", "da0s1"})}, {"ashift", "99"}}).contains("sector size"));
+
+        // From a device, the builder opens with that device already ticked.
+        for (const Action &a : actionsFor(t, "disk:ada4"))
+            if (a.op == "zpool.create")
+                QCOMPARE(a.params[2].def.toArray(), pick({"ada4"}));
+        for (const Action &a : actionsFor(t, "partition:ada0p3"))
+            QVERIFY(a.op != "zpool.create");
     }
 
     void growTuneAndRelabel()

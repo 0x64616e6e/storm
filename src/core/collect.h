@@ -24,6 +24,8 @@ private:
     QHash<QString, QJsonObject> healthCache_;
     QDateTime healthAt_;
     QString backupDir_;
+    QString importable_, importableDestroyed_;  // `zpool import` scans every device, so it is cached
+    QDateTime importAt_;
 };
 
 }  // namespace storm

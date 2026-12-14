@@ -32,6 +32,8 @@ struct RawInputs {
     QHash<QString, QString> dumpe2fs;     // provider name -> `dumpe2fs -h` output, for ext filesystems
     QHash<QString, QJsonObject> health;   // disk name -> health object
     QString fstab;                        // contents of /etc/fstab
+    QString zpoolImport;                  // `zpool import`: pools that could be imported
+    QString zpoolImportDestroyed;         // `zpool import -D`: destroyed pools that could be recovered
     QVector<QPair<QString, QString>> backups;  // saved partition tables: file name, contents
     QJsonArray capabilities;              // detectCapabilities(); empty in tests means "assume present"
     bool privileged = false;

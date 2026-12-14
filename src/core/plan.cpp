@@ -89,6 +89,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
     // Actions that belong to the system rather than to one object are offered on the overview.
     if (nodeId == "overview:") {
         out.push_back({"cam.rescan", "meta:discovery", "Look for new storage devices", true, {}, {}});
+        poolActions(t, nodeId, out);
         return out;
     }
     const Node *n = t.node(nodeId);
@@ -182,6 +183,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         const QString why = scrubObstacle(*n);
         out.push_back({"zpool.scrub", nodeId, "Start scrub", why.isEmpty(), why, {}});
     }
+    poolActions(t, nodeId, out);
     return out;
 }
 
@@ -206,6 +208,11 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "unmount" || op == "unmount.tree" || op == "unmount.force") planUnmount(t, *n, op, ctx, p);
     else if (op == "zfs.snapshot") planSnapshot(t, *n, params, p);
     else if (op == "zpool.scrub") planScrub(*n, p);
+    else if (op == "zpool.export") planPoolExport(t, *n, ctx, p);
+    else if (op == "zpool.destroy") planPoolDestroy(t, *n, ctx, p);
+    else if (op == "zpool.rename") planPoolRename(t, *n, params, ctx, p);
+    else if (op == "zpool.import") planPoolImport(t, *n, params, ctx, p);
+    else if (op == "zpool.create") planPoolCreate(t, params, p);
     else if (op == "gpart.destroy") planDestroyTable(t, *n, p);
     else if (op == "gpart.create") planCreateTable(t, *n, params, p);
     else if (op == "gpart.backup") planBackupTable(*n, p);

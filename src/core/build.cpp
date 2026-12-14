@@ -374,7 +374,11 @@ struct Builder {
             } else if (m.source.startsWith("/dev/")) {
                 const QString p = provider(m.source);
                 t.link(p, id, "mount");
-                mark(p, m.fstype, "mounted");
+                // FUSE mounts report "fusefs.<helper>"; record what is actually on the device.
+                const QString fs = !m.fstype.startsWith("fusefs") ? m.fstype
+                                 : m.fstype.contains("ntfs") ? QStringLiteral("ntfs")
+                                 : m.fstype.contains("exfat") ? QStringLiteral("exfat") : m.fstype;
+                mark(p, fs, "mounted");
             }
         }
         for (const RawMount &m : in.mounts) {
@@ -587,6 +591,7 @@ Topology buildTopology(const RawInputs &in)
                         QStringLiteral("%1 %2").arg(c.toObject().value("detail").toString(), c.toObject().value("hint").toString()).simplified());
     b.content();
     b.t.setAttr(b.t.add("meta", "discovery"), "privileged", in.privileged);
+    b.t.setAttr("meta:discovery", "fusefs", in.fusefsLoaded);
     if (!in.errors.isEmpty())
         b.t.setAttr("meta:discovery", "errors", in.errors.join("\n"));
     return b.t;

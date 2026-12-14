@@ -87,6 +87,24 @@ Plan Plan::fromJson(const QJsonObject &o)
 
 // ---- Helpers ---------------------------------------------------------------
 
+static QString missingCapability(const Topology &t, const QString &id);
+
+// Filesystems mounted by a FUSE program rather than a kernel driver.
+struct FuseMount {
+    const char *fs, *capability, *program, *path, *title;
+};
+static const FuseMount kFuseMounts[] = {
+    {"ntfs", "fs.ntfs", "ntfs-3g", "/usr/local/bin/ntfs-3g", "NTFS"},
+    {"exfat", "fs.exfat.mount", "mount.exfat-fuse", "/usr/local/sbin/mount.exfat-fuse", "exFAT"},
+};
+static const FuseMount *fuseMount(const QString &fs)
+{
+    for (const FuseMount &m : kFuseMounts)
+        if (fs == m.fs)
+            return &m;
+    return nullptr;
+}
+
 namespace {
 
 // Filesystems the base system can mount directly with mount -t.
@@ -123,8 +141,10 @@ QString providerMountObstacle(const Topology &t, const Node &n)
         return priv ? QStringLiteral("No recognised filesystem on this provider.")
                     : QStringLiteral("Filesystem unknown: signatures can only be probed by the privileged stormd service.");
     }
-    if (c == "ntfs")
-        return "NTFS needs ntfs-3g (pkg install fusefs-ntfs); mounting it through STORM is not supported yet.";
+    if (const FuseMount *m = fuseMount(c)) {
+        const QString missing = missingCapability(t, m->capability);
+        return missing.isEmpty() ? QString() : "Not available on this system. " + missing;
+    }
     if (!kNativeFs.contains(c))
         return QStringLiteral("STORM cannot mount '%1' filesystems yet.").arg(c);
     return {};
@@ -203,8 +223,10 @@ static QStringList inUseReasons(const Topology &t, const Node &n);
 static QString inUseReasonFor(const Topology &t, const Node &n) { return inUseReasons(t, n).value(0); }
 static void partitionActions(const Topology &t, const Node &n, QVector<Action> &out);
 static void formatActions(const Topology &t, const Node &n, QVector<Action> &out);
+static void appendMountSteps(const Topology &t, const QString &fs, const QString &dev, const QString &mp, bool readOnly,
+                             const QString &description, Plan &p);
 static void extMountCheck(const Topology &t, const Node &n, bool readOnly, Plan &p);
-static void planExtCheck(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
+static void planFsCheck(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
 static void planExtResize(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
 
 QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
@@ -336,11 +358,7 @@ static void planMount(const Topology &t, const Node &n, const QJsonObject &param
     if (!p.blockers.isEmpty())
         return;
     p.changes << QStringLiteral("Mount /dev/%1 (%2) at %3%4").arg(n.name, fs, mp, ro ? " read-only" : "");
-    QStringList argv{"mount", "-t", fs};
-    if (ro)
-        argv << "-o" << "ro";
-    argv << "/dev/" + n.name << mp;
-    p.steps.push_back({"Mount the filesystem", argv, true});
+    appendMountSteps(t, fs, "/dev/" + n.name, mp, ro, "Mount the filesystem", p);
 }
 
 static void planUnmount(const Topology &t, const Node &m, Plan &p)
@@ -1057,9 +1075,55 @@ static QString fstabAddObstacle(const Topology &t, const Node &n)
     if (c.isEmpty())
         return n.attrs.value("table").isObject() ? QStringLiteral("This device holds a partition table; choose one of its partitions.")
                                                  : QStringLiteral("No recognised filesystem on this provider.");
+    if (const FuseMount *m = fuseMount(c)) {
+        const QString missing = missingCapability(t, m->capability);
+        return missing.isEmpty() ? QString() : "Not available on this system. " + missing;
+    }
     if (!kNativeFs.contains(c))
         return QStringLiteral("STORM cannot write fstab entries for '%1' filesystems yet.").arg(c);
     return {};
+}
+
+// The steps that mount `fs` from `dev` at `mp` now. FUSE filesystems need the
+// kernel module, which is loaded as its own visible step when it is not already.
+static void appendMountSteps(const Topology &t, const QString &fs, const QString &dev, const QString &mp, bool readOnly,
+                             const QString &description, Plan &p)
+{
+    QStringList argv;
+    if (const FuseMount *m = fuseMount(fs)) {
+        const Node *meta = t.node("meta:discovery");
+        if (!meta || !meta->attrs.value("fusefs").toBool())
+            p.steps.push_back({"Load the FUSE kernel module (does nothing if already loaded)", {"kldload", "-n", "fusefs"}, true});
+        p.warnings << QStringLiteral("%1 is mounted through %2, a FUSE program, not a kernel driver. It is slower than a native "
+                                     "filesystem, and the mount lasts only as long as that program keeps running.").arg(m->title, m->program);
+        argv << m->program;
+    } else {
+        argv << "mount" << "-t" << fs;
+    }
+    if (readOnly)
+        argv << "-o" << "ro";
+    argv << dev << mp;
+    p.steps.push_back({description, argv, true});
+}
+
+// The fstab entry that mounts `fs` at boot. FUSE filesystems go through
+// mount(8)'s mountprog option and must wait until late in startup.
+static FstabEntry bootEntry(const QString &fs, const QString &device, const QString &mp, const QString &options, Plan &p)
+{
+    FstabEntry e;
+    e.device = device;
+    e.mountpoint = mp;
+    e.fstype = fs;
+    e.options = options;
+    e.dump = e.pass = (fs == "ufs" || fs == "msdosfs") ? 2 : 0;
+    if (const FuseMount *m = fuseMount(fs)) {
+        QStringList opts = options.split(',', Qt::SkipEmptyParts);
+        opts.removeAll("late");
+        e.options = QStringLiteral("mountprog=%1,late").arg(m->path) + (opts.isEmpty() ? QString() : "," + opts.join(','));
+        p.warnings << "This entry only works if the FUSE kernel module is loaded at boot. STORM does not change rc.conf: "
+                      "run  sysrc kld_list+=fusefs  once if it is not already there.";
+    }
+    return e;
 }
 
 static void planFstabAdd(const Topology &t, const Node &n, const QJsonObject &params, const PlanContext &ctx, Plan &p)
@@ -1092,12 +1156,8 @@ static void planFstabAdd(const Topology &t, const Node &n, const QJsonObject &pa
             p.blockers << "Mount options must be a comma-separated list such as rw,noatime.";
     }
     QString how;
-    FstabEntry e;
-    e.device = stableDevice(t, n, &how);
-    e.mountpoint = swap ? QStringLiteral("none") : mp;
-    e.fstype = fs;
-    e.options = options;
-    e.dump = e.pass = (fs == "ufs" || fs == "msdosfs") ? 2 : 0;
+    const QString device = stableDevice(t, n, &how);
+    const FstabEntry e = bootEntry(fs, device, swap ? QStringLiteral("none") : mp, options, p);
 
     describeBacking(t, n.id, p);
     p.facts.push_back({"Content", fs.isEmpty() ? QStringLiteral("unknown") : fs});
@@ -1171,6 +1231,8 @@ static const Format kFormats[] = {
     {"format.ufs", "ufs", "UFS", "fs.ufs"},
     {"format.msdosfs", "msdosfs", "FAT", "fs.msdosfs"},
     {"format.ext", "ext2fs", "ext2/3/4", "fs.ext.tools"},
+    {"format.ntfs", "ntfs", "NTFS", "fs.ntfs"},
+    {"format.exfat", "exfat", "exFAT", "fs.exfat.tools"},
 };
 
 // Empty when the capability is present; otherwise what is missing and how to get it.
@@ -1276,6 +1338,19 @@ static void planFormat(const Topology &t, const Node &n, const Format &f, const 
             argv << "-F" << width;
             summary << "FAT" + width;
         }
+        if (width == "32") {
+            // FAT32 needs at least 65525 clusters, and newfs_msdos's default cluster size is often too
+            // large for that on small devices (the FreeBSD installer passes -c 1 for the same reason).
+            // Pick the largest cluster size, up to 32 KiB, that leaves a comfortable margin.
+            const qint64 sectors = n.num("size") / qMax<qint64>(n.num("sectorsize"), 1);
+            qint64 cluster = 0;
+            for (qint64 c = 1; c <= 64 && sectors / c >= 68000; c *= 2)
+                cluster = c;
+            if (cluster == 0)
+                p.blockers << QStringLiteral("%1 is too small for FAT32 (%2); choose automatic or FAT16.").arg(n.name, humanSize(n.num("size")));
+            else
+                argv << "-c" << QString::number(cluster);
+        }
         if (!label.isEmpty()) {
             argv << "-L" << label;
             labelPath = "/dev/msdosfs/" + label;
@@ -1283,6 +1358,34 @@ static void planFormat(const Topology &t, const Node &n, const Format &f, const 
         if (n.kind == "partition" && n.str("type").startsWith("freebsd"))
             p.warnings << QStringLiteral("The partition type of %1 is %2, which does not say FAT. Change it afterwards (efi for an EFI "
                                          "system partition, ms-basic-data otherwise).").arg(n.name, n.str("type"));
+    } else if (fs == "ntfs") {
+        static const QRegularExpression ok(QStringLiteral("^[A-Za-z0-9_.-]{1,32}$"));
+        if (!label.isEmpty() && !ok.match(label).hasMatch())
+            p.blockers << "NTFS labels here may contain letters, digits, _ . - and be at most 32 characters.";
+        // -F: mkntfs would otherwise refuse whole disks and stop to ask about things this plan has established.
+        argv << "mkntfs" << "-F";
+        if (params.value("quick").toBool(true)) {
+            argv << "-Q";
+            summary << "quick format";
+        } else {
+            summary << "full format";
+            p.warnings << "A full format writes zeroes to the whole device and checks it for bad sectors. On a large device this takes a long time.";
+        }
+        if (!label.isEmpty()) {
+            argv << "-L" << label;
+            labelPath = "/dev/ntfs/" + label;
+        }
+        if (n.kind == "partition" && n.str("type").startsWith("freebsd"))
+            p.warnings << QStringLiteral("The partition type of %1 is %2. Change it to ms-basic-data (GPT) or ntfs (MBR) afterwards so Windows recognises it.").arg(n.name, n.str("type"));
+    } else if (fs == "exfat") {
+        static const QRegularExpression ok(QStringLiteral("^[A-Za-z0-9_.-]{1,15}$"));
+        if (!label.isEmpty() && !ok.match(label).hasMatch())
+            p.blockers << "exFAT labels here may contain letters, digits, _ . - and be at most 15 characters.";
+        argv << "mkexfatfs";
+        if (!label.isEmpty())
+            argv << "-n" << label;  // FreeBSD exposes no /dev node for exFAT labels, so fstab cannot use it
+        if (n.kind == "partition" && n.str("type").startsWith("freebsd"))
+            p.warnings << QStringLiteral("The partition type of %1 is %2. Change it to ms-basic-data afterwards so other systems recognise it.").arg(n.name, n.str("type"));
     } else {
         const QString version = params.value("version").toString(QStringLiteral("ext4"));
         const QString features = extCreateFeatures(version);
@@ -1343,16 +1446,12 @@ static void planFormat(const Topology &t, const Node &n, const Format &f, const 
     p.steps.push_back({"Create the filesystem", argv, false});
     if (!mp.isEmpty()) {
         p.changes << QStringLiteral("Mount it at %1").arg(mp);
-        p.steps.push_back({"Mount the new filesystem", {"mount", "-t", fs, "/dev/" + n.name, mp}, true});
+        appendMountSteps(t, fs, "/dev/" + n.name, mp, false, "Mount the new filesystem", p);
     }
     if (atBoot) {
         QString how;
-        FstabEntry e;
-        e.device = deviceAfterFormat(t, n, labelPath, &how);
-        e.mountpoint = mp;
-        e.fstype = fs;
-        e.dump = e.pass = 2;
-        appendFstabStep(n, e, how, p);
+        const QString device = deviceAfterFormat(t, n, labelPath, &how);
+        appendFstabStep(n, bootEntry(fs, device, mp, QStringLiteral("rw"), p), how, p);
     } else {
         p.changes << "/etc/fstab is not changed";
     }
@@ -1381,9 +1480,9 @@ static void extMountCheck(const Topology &t, const Node &n, bool readOnly, Plan 
         p.warnings << "FreeBSD does not use the ext journal. After a crash or power loss, check the filesystem before mounting it again.";
 }
 
-static QString extToolObstacle(const Topology &t, const Node &n)
+static QString fsToolObstacle(const Topology &t, const Node &n, const QString &capability)
 {
-    const QString missing = missingCapability(t, "fs.ext.tools");
+    const QString missing = missingCapability(t, capability);
     if (!missing.isEmpty())
         return "Not available on this system. " + missing;
     const QStringList mounted = mountsOf(t, n.id);
@@ -1392,37 +1491,69 @@ static QString extToolObstacle(const Topology &t, const Node &n)
     return {};
 }
 
-static void planExtCheck(const Topology &t, const Node &n, const QJsonObject &params, Plan &p)
+// How each filesystem is checked and repaired. An empty command means that
+// mode does not exist for that filesystem.
+struct Checker {
+    const char *fs, *capability, *title;
+    QStringList check, safe, all;
+    QVector<int> ok;   // exit statuses, besides 0, that mean the repair worked
+    const char *note;  // shown with any repair
+};
+static const Checker *checkerFor(const QString &fs)
+{
+    static const QVector<Checker> table{
+        {"ufs", "fs.ufs", "UFS", {"fsck_ffs", "-n"}, {"fsck_ffs", "-f", "-p"}, {"fsck_ffs", "-f", "-y"}, {}, ""},
+        {"msdosfs", "fs.msdosfs", "FAT", {"fsck_msdosfs", "-n"}, {"fsck_msdosfs", "-p"}, {"fsck_msdosfs", "-y"}, {}, ""},
+        {"ext2fs", "fs.ext.tools", "ext", {"e2fsck", "-f", "-n"}, {"e2fsck", "-f", "-p"}, {"e2fsck", "-f", "-y"}, {1, 2}, ""},
+        {"ntfs", "fs.ntfs", "NTFS", {"ntfsfix", "-n"}, {"ntfsfix"}, {}, {},
+         "ntfsfix is not chkdsk. It repairs a few common inconsistencies and marks the volume so that Windows runs a full check the next time it starts."},
+        {"exfat", "fs.exfat.tools", "exFAT", {"exfatfsck", "-n"}, {"exfatfsck", "-p"}, {"exfatfsck", "-y"}, {}, ""},
+    };
+    for (const Checker &c : table)
+        if (fs == c.fs)
+            return &c;
+    return nullptr;
+}
+
+static void planFsCheck(const Topology &t, const Node &n, const QJsonObject &params, Plan &p)
 {
     const QString mode = params.value("mode").toString(QStringLiteral("check only"));
-    p.title = QStringLiteral("%1 the ext filesystem on %2").arg(mode == "check only" ? "Check" : "Repair", n.name);
-    if (!isProvider(n) || contentOf(t, n.id) != "ext2fs") {
-        p.blockers << "There is no ext2/3/4 filesystem on this device.";
+    const Checker *c = isProvider(n) ? checkerFor(contentOf(t, n.id)) : nullptr;
+    p.title = QStringLiteral("%1 the %2filesystem on %3").arg(mode == "check only" ? "Check" : "Repair", c ? QString(c->title) + " " : QString(), n.name);
+    if (!c) {
+        p.blockers << "There is no filesystem STORM can check on this device.";
         return;
     }
-    const QString why = extToolObstacle(t, n);
+    const QString why = fsToolObstacle(t, n, c->capability);
     if (!why.isEmpty()) {
         p.blockers << why;
         return;
     }
     const QString dev = "/dev/" + n.name;
+    const QStringList command = mode == "check only" ? c->check : mode == "repair safely" ? c->safe : mode == "repair everything" ? c->all : QStringList();
+    if (command.isEmpty() && (mode == "repair safely" || mode == "repair everything")) {
+        p.blockers << QStringLiteral("'%1' is not available for %2 filesystems.").arg(mode, c->title);
+        return;
+    }
+    if (mode != "check only" && *c->note)
+        p.warnings << c->note;
     if (mode == "check only") {
         describeBacking(t, n.id, p);
         p.changes << "Nothing is changed";
         p.changes << "If problems are found, the job is reported as failed and its output lists them";
-        p.steps.push_back({"Check the filesystem without changing it", {"e2fsck", "-f", "-n", dev}, true});
+        p.steps.push_back({"Check the filesystem without changing it", command + QStringList{dev}, true});
     } else if (mode == "repair safely") {
         p.danger = Danger::Caution;
         describeBacking(t, n.id, p);
         p.blockers << inUseReasons(t, n);
         p.changes << "Fix the problems that can be fixed without any risk to data";
         p.changes << "Stop without changing anything further if a problem needs a decision";
-        p.steps.push_back({"Repair the filesystem (safe fixes only)", {"e2fsck", "-f", "-p", dev}, false, {}, {}, {}, {1, 2}});
+        p.steps.push_back({"Repair the filesystem (safe fixes only)", command + QStringList{dev}, false, {}, {}, {}, c->ok});
     } else if (mode == "repair everything") {
         guardDestructive(t, n, p);
-        p.warnings << "This answers yes to every repair e2fsck proposes. Damaged files and directories can be removed or moved to lost+found.";
+        p.warnings << "This answers yes to every repair the checker proposes. Damaged files and directories can be removed or moved to lost+found.";
         p.changes << "Repair every problem found, discarding data where that is the only way to make the filesystem consistent";
-        p.steps.push_back({"Repair the filesystem (all fixes)", {"e2fsck", "-f", "-y", dev}, false, {}, {}, {}, {1, 2}});
+        p.steps.push_back({"Repair the filesystem (all fixes)", command + QStringList{dev}, false, {}, {}, {}, c->ok});
     } else {
         p.blockers << "Choose check only, repair safely or repair everything.";
     }
@@ -1440,7 +1571,7 @@ static void planExtResize(const Topology &t, const Node &n, const QJsonObject &p
         p.blockers << "There is no ext2/3/4 filesystem on this device.";
         return;
     }
-    const QString why = extToolObstacle(t, n);
+    const QString why = fsToolObstacle(t, n, "fs.ext.tools");
     if (!why.isEmpty()) {
         p.blockers << why;
         return;
@@ -1553,10 +1684,16 @@ static void formatActions(const Topology &t, const Node &n, QVector<Action> &out
     const QStringList swapping = activeSwap(t, n);
     if (!swapping.isEmpty())
         out.push_back({"swap.off", n.id, "Turn swap off", true, {}, {}});
+    if (const Checker *c = checkerFor(contentOf(t, n.id))) {
+        const QString why = fsToolObstacle(t, n, c->capability);
+        QStringList modes{"check only"};
+        if (!c->safe.isEmpty()) modes << "repair safely";
+        if (!c->all.isEmpty()) modes << "repair everything";
+        out.push_back({"fs.check", n.id, QStringLiteral("Check or repair %1 filesystem").arg(c->title), why.isEmpty(), why,
+                       {{"mode", "What to do", "choice", "check only", modes}}});
+    }
     if (contentOf(t, n.id) == "ext2fs") {
-        const QString why = extToolObstacle(t, n);
-        out.push_back({"ext.check", n.id, "Check or repair ext filesystem", why.isEmpty(), why,
-                       {{"mode", "What to do", "choice", "check only", {"check only", "repair safely", "repair everything"}}}});
+        const QString why = fsToolObstacle(t, n, "fs.ext.tools");
         out.push_back({"ext.resize", n.id, "Resize ext filesystem", why.isEmpty(), why,
                        {{"size", QStringLiteral("New size (e.g. 20G; empty = fill %1)").arg(n.name), "string", ""}}});
     }
@@ -1579,6 +1716,11 @@ static void formatActions(const Topology &t, const Node &n, QVector<Action> &out
             params = {{"label", "Label (optional, capitals and digits, up to 11)", "string", ""},
                       {"fattype", "FAT size", "choice", n.str("type") == "efi" && n.num("size") >= (qint64(64) << 20) ? "32" : "auto",
                        {"auto", "12", "16", "32"}}};
+        else if (QString(f.fs) == "ntfs")
+            params = {{"label", "Label (optional, up to 32 characters)", "string", ""},
+                      {"quick", "Quick format (do not zero the device or scan for bad sectors)", "bool", true}};
+        else if (QString(f.fs) == "exfat")
+            params = {{"label", "Label (optional, up to 15 characters)", "string", ""}};
         else
             params = {{"label", "Label (optional, up to 16 characters)", "string", ""},
                       {"version", "Version", "choice", "ext4", {"ext2", "ext3", "ext4"}},
@@ -1625,7 +1767,12 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
         p.blockers << QStringLiteral("%1 no longer exists.").arg(target);
         return p;
     }
-    if (op == "mount") planMount(t, *n, params, ctx, p);
+    const Format *format = nullptr;
+    for (const Format &f : kFormats)
+        if (op == f.op)
+            format = &f;
+    if (format) planFormat(t, *n, *format, params, ctx, p);
+    else if (op == "mount") planMount(t, *n, params, ctx, p);
     else if (op == "unmount") planUnmount(t, *n, p);
     else if (op == "zfs.snapshot") planSnapshot(t, *n, params, p);
     else if (op == "zpool.scrub") planScrub(*n, p);
@@ -1638,10 +1785,7 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "gpart.delete") planDeletePartition(t, *n, p);
     else if (op == "gpart.resize") planResizePartition(t, *n, params, p);
     else if (op == "gpart.modify") planModifyPartition(t, *n, params, p);
-    else if (op == "format.ufs") planFormat(t, *n, kFormats[0], params, ctx, p);
-    else if (op == "format.msdosfs") planFormat(t, *n, kFormats[1], params, ctx, p);
-    else if (op == "format.ext") planFormat(t, *n, kFormats[2], params, ctx, p);
-    else if (op == "ext.check") planExtCheck(t, *n, params, p);
+    else if (op == "fs.check") planFsCheck(t, *n, params, p);
     else if (op == "ext.resize") planExtResize(t, *n, params, p);
     else if (op == "swap.on") planSwapOn(t, *n, params, p);
     else if (op == "swap.off") planSwapOff(t, *n, p);

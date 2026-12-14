@@ -4,6 +4,7 @@
 
 #include <QByteArray>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
@@ -31,6 +32,7 @@ struct RawInputs {
     QHash<QString, QJsonObject> health;   // disk name -> health object
     QString fstab;                        // contents of /etc/fstab
     QVector<QPair<QString, QString>> backups;  // saved partition tables: file name, contents
+    QJsonArray capabilities;              // detectCapabilities(); empty in tests means "assume present"
     bool privileged = false;
     QStringList errors;
 };

@@ -1,6 +1,7 @@
 #include "collect.h"
 
 #include "build.h"
+#include "capabilities.h"
 #include "runner.h"
 
 #include <QDir>
@@ -95,6 +96,7 @@ RawInputs Collector::collect()
     in.privileged = geteuid() == 0;
     in.geomXml = readSysctl("kern.geom.confxml", in.errors);
     in.mounts = readMounts();
+    in.capabilities = detectCapabilities();
     {
         QFile f("/etc/fstab");
         if (f.open(QIODevice::ReadOnly))

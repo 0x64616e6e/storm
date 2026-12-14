@@ -569,6 +569,11 @@ Topology buildTopology(const RawInputs &in)
     b.mounts();
     b.fstab();
     b.backups();
+    // What this system cannot do, so that actions can say why and how to fix it.
+    for (const QJsonValue &c : in.capabilities)
+        if (!c.toObject().value("available").toBool())
+            b.t.setAttr(b.t.add("meta", "missing"), c.toObject().value("id").toString(),
+                        QStringLiteral("%1 %2").arg(c.toObject().value("detail").toString(), c.toObject().value("hint").toString()).simplified());
     b.content();
     b.t.setAttr(b.t.add("meta", "discovery"), "privileged", in.privileged);
     if (!in.errors.isEmpty())

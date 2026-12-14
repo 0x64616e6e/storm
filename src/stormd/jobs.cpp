@@ -106,7 +106,7 @@ QJsonArray JobManager::toJson() const
     return a;
 }
 
-QString JobManager::submit(const Plan &plan, const QString &user, uint uid, QString *error)
+QString JobManager::submit(const Plan &plan, const QString &user, uint uid, QString *error, const QHash<QString, QString> &secrets)
 {
     if (!plan.executable()) {
         *error = "the plan is not executable";
@@ -127,7 +127,17 @@ QString JobManager::submit(const Plan &plan, const QString &user, uint uid, QStr
         r.edit = s.edit;
         r.stdinBackup = s.stdinBackup;
         r.okExits = s.okExits;
+        r.stdinSecret = s.stdinSecret;
         j.steps << r;
+    }
+    // Everything the plan says it needs must have been supplied; nothing else is kept.
+    for (const SecretPrompt &s : plan.secrets) {
+        const QString value = secrets.value(s.name);
+        if (value.isEmpty() || value.contains('\n')) {
+            *error = QStringLiteral("the %1 this plan needs was not supplied").arg(s.name);
+            return {};
+        }
+        j.secrets.insert(s.name, value.toUtf8());
     }
     // No audit trail, no execution.
     QJsonObject rec = j.toJson();
@@ -238,14 +248,31 @@ void JobManager::runStep(const QString &id, int index)
     auto *p = new QProcess(this);
     procs_.insert(id, p);
     p->setProcessEnvironment(cleanEnvironment());
-    p->setStandardInputFile(input);
-    connect(p, &QProcess::readyReadStandardOutput, this, [this, id, index, p] {
+    const QByteArray secret = rec.stdinSecret.isEmpty() ? QByteArray() : j->secrets.value(rec.stdinSecret);
+    if (!rec.stdinSecret.isEmpty() && secret.isEmpty()) {
+        rec.error = QStringLiteral("the %1 for this step is not available").arg(rec.stdinSecret);
+        rec.finished = rec.started;
+        procs_.remove(id);
+        p->deleteLater();
+        finish(*j, "failed", QStringLiteral("%1: %2.").arg(rec.description, rec.error));
+        return;
+    }
+    if (secret.isEmpty())
+        p->setStandardInputFile(input);
+    // A tool that echoes what it was given must not put a secret into the job record.
+    auto scrubbed = [this, id](QString text) {
+        if (const Job *job = find(id))
+            for (const QByteArray &value : job->secrets)
+                text.replace(QString::fromUtf8(value), QStringLiteral("[secret]"));
+        return text;
+    };
+    connect(p, &QProcess::readyReadStandardOutput, this, [this, id, index, p, scrubbed] {
         if (Job *job = find(id))
-            job->steps[index].out += QString::fromUtf8(p->readAllStandardOutput()).left(kMaxCapture - job->steps[index].out.size());
+            job->steps[index].out = scrubbed(job->steps[index].out + QString::fromUtf8(p->readAllStandardOutput())).left(kMaxCapture);
     });
-    connect(p, &QProcess::readyReadStandardError, this, [this, id, index, p] {
+    connect(p, &QProcess::readyReadStandardError, this, [this, id, index, p, scrubbed] {
         if (Job *job = find(id))
-            job->steps[index].err += QString::fromUtf8(p->readAllStandardError()).left(kMaxCapture - job->steps[index].err.size());
+            job->steps[index].err = scrubbed(job->steps[index].err + QString::fromUtf8(p->readAllStandardError())).left(kMaxCapture);
     });
     auto done = [this, id, index, p](const QString &startError) {
         if (!procs_.contains(id))
@@ -291,6 +318,10 @@ void JobManager::runStep(const QString &id, int index)
             done(p->errorString());
     });
     p->start(prog, rec.argv.mid(1));
+    if (!secret.isEmpty()) {  // on standard input, one line, never on the command line
+        p->write(secret + '\n');
+        p->closeWriteChannel();
+    }
 }
 
 QString JobManager::saveBackup(const Job &job, const StepRecord &step, QString *error) const
@@ -375,6 +406,10 @@ void JobManager::finish(Job &job, const QString &state, const QString &error)
     job.state = state;
     job.error = error;
     job.finished = QDateTime::currentDateTimeUtc();
+    // The job is over: forget what it was told in confidence.
+    for (QByteArray &value : job.secrets)
+        value.fill('\0');
+    job.secrets.clear();
     QJsonObject rec = job.toJson();
     rec.insert("event", "job.finished");
     QString jerr;

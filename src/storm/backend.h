@@ -20,7 +20,7 @@ public:
 
     virtual void refresh() = 0;
     virtual void requestPlan(const QString &op, const QString &target, const QJsonObject &params) = 0;
-    virtual void execute(const QString &planId, const QString &confirmation) = 0;
+    virtual void execute(const QString &planId, const QString &confirmation, const QJsonObject &secrets = {}) = 0;
     virtual void requestProperties(const QString &dataset) = 0;
     virtual void cancelJob(const QString &jobId) { Q_UNUSED(jobId); }
     virtual void requestHistory() {}  // finished jobs from the audit journal; admins only
@@ -53,7 +53,7 @@ public:
     void cancelJob(const QString &jobId) override;
     void requestHistory() override;
     void requestPlan(const QString &op, const QString &target, const QJsonObject &params) override;
-    void execute(const QString &planId, const QString &confirmation) override;
+    void execute(const QString &planId, const QString &confirmation, const QJsonObject &secrets = {}) override;
     void requestProperties(const QString &dataset) override;
 
 private:
@@ -81,7 +81,7 @@ public:
     QString cannotExecuteReason() const override;
     void refresh() override;
     void requestPlan(const QString &op, const QString &target, const QJsonObject &params) override;
-    void execute(const QString &planId, const QString &confirmation) override;
+    void execute(const QString &planId, const QString &confirmation, const QJsonObject &secrets = {}) override;
     void requestProperties(const QString &dataset) override;
 
 private:

@@ -131,9 +131,9 @@ void RemoteBackend::requestPlan(const QString &op, const QString &target, const 
     send("plan.create", {{"op", op}, {"target", target}, {"params", params}});
 }
 
-void RemoteBackend::execute(const QString &planId, const QString &confirmation)
+void RemoteBackend::execute(const QString &planId, const QString &confirmation, const QJsonObject &secrets)
 {
-    send("plan.execute", {{"plan", planId}, {"confirm", confirmation}});
+    send("plan.execute", {{"plan", planId}, {"confirm", confirmation}, {"secrets", secrets}});
 }
 
 void RemoteBackend::requestProperties(const QString &dataset)
@@ -180,7 +180,7 @@ void LocalBackend::requestPlan(const QString &op, const QString &target, const Q
     emit planReady(p);
 }
 
-void LocalBackend::execute(const QString &, const QString &)
+void LocalBackend::execute(const QString &, const QString &, const QJsonObject &)
 {
     emit failed(cannotExecuteReason());
 }

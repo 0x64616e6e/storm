@@ -348,7 +348,25 @@ MainWindow::MainWindow(Backend *backend, QWidget *parent) : QMainWindow(parent),
             renderPlan();
         });
         connect(exec_, &QPushButton::clicked, this, [this] {
-            b_->execute(plan_.id, confirm_->text());
+            // Passphrases and the like are asked for now, sent with the request, and not kept.
+            QJsonObject secrets;
+            for (const SecretPrompt &s : plan_.secrets) {
+                bool ok = false;
+                const QString value = QInputDialog::getText(this, plan_.title, s.prompt, QLineEdit::Password, {}, &ok);
+                if (!ok || value.isEmpty())
+                    return;  // cancelled: the plan stays for another try
+                if (s.confirm) {
+                    const QString again = QInputDialog::getText(this, plan_.title, s.prompt + "\n\nType it once more:", QLineEdit::Password, {}, &ok);
+                    if (!ok)
+                        return;
+                    if (again != value) {
+                        statusBar()->showMessage("The two entries did not match. Nothing was started.", 15000);
+                        return;
+                    }
+                }
+                secrets[s.name] = value;
+            }
+            b_->execute(plan_.id, confirm_->text(), secrets);
             havePlan_ = false;
             renderPlan();
         });

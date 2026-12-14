@@ -222,7 +222,12 @@ QJsonObject Service::handle(Client &c, const QString &method, const QJsonObject 
         if (!p.confirmToken.isEmpty() && params.value("confirm").toString() != p.confirmToken)
             return fail("confirmation", "the confirmation text does not match");
         QString err;
-        const QString job = jobs_->submit(p, c.user, c.uid, &err);
+        // Secrets travel with the request to run, are handed to the job, and are kept nowhere else.
+        QHash<QString, QString> secrets;
+        const QJsonObject given = params.value("secrets").toObject();
+        for (auto i = given.begin(); i != given.end(); ++i)
+            secrets.insert(i.key(), i.value().toString());
+        const QString job = jobs_->submit(p, c.user, c.uid, &err, secrets);
         if (job.isEmpty())
             return fail("failed", err);
         return {{"job", job}};

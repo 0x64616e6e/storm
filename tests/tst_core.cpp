@@ -1538,6 +1538,135 @@ private slots:
             QVERIFY(!a.op.startsWith("glabel."));
     }
 
+    void secretsReachTheCommandAndNothingElse()
+    {
+        QTemporaryDir dir;
+        Journal journal(dir.filePath("audit.jsonl"));
+        JobManager jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
+                        [](const Plan &, const Topology &) { return QString(); }, &journal);
+        const QString passphrase = "correct horse battery";
+        Plan p;
+        p.title = "t";
+        p.secrets = {{"passphrase", "Passphrase", true}};
+        // The command checks what it was given on stdin, and (like a careless tool) echoes it back.
+        p.steps = {{"Use the passphrase", {"sh", "-c", "read x; echo \"got: $x\"; echo \"again $x\" >&2; test \"$x\" = \"$(printf 'correct\\040horse\\040battery')\""},
+                    true, {}, {}, {}, {}, "passphrase"}};
+        // A plan carries the question, never an answer.
+        const QByteArray planJson = QJsonDocument(p.toJson()).toJson();
+        QVERIFY(planJson.contains("Passphrase") && !planJson.contains("correct horse"));
+        QCOMPARE(Plan::fromJson(p.toJson()).secrets.size(), 1);
+        QVERIFY(Plan::fromJson(p.toJson()).secrets[0].confirm);
+        QCOMPARE(Plan::fromJson(p.toJson()).steps[0].stdinSecret, QString("passphrase"));
+
+        QString err;
+        QVERIFY(jobs.submit(p, "u", 1, &err).isEmpty());  // not supplied: refused before anything runs
+        QVERIFY(err.contains("passphrase this plan needs was not supplied"));
+        QVERIFY(jobs.submit(p, "u", 1, &err, {{"passphrase", "two\nlines"}}).isEmpty());
+        QVERIFY(jobs.toJson().isEmpty());
+
+        const QString id = jobs.submit(p, "u", 1, &err, {{"passphrase", passphrase}});
+        QVERIFY2(!id.isEmpty(), qPrintable(err));
+        QTRY_VERIFY(jobs.job(id)->done());
+        const Job *job = jobs.job(id);
+        QCOMPARE(job->state, QString("succeeded"));          // so the command really received it
+        QCOMPARE(job->steps[0].out, QString("got: [secret]\n"));
+        QCOMPARE(job->steps[0].err, QString("again [secret]\n"));
+        QVERIFY(job->secrets.isEmpty());                     // forgotten once the job is over
+        // Not in what clients are sent, and not in the audit journal.
+        QVERIFY(!QJsonDocument(jobs.toJson()).toJson().contains("correct horse"));
+        QFile f(journal.path());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray written = f.readAll();
+        QVERIFY(written.contains("job.finished") && !written.contains("correct horse"));
+
+        // A wrong passphrase fails the job, and is not recorded either.
+        const QString bad = jobs.submit(p, "u", 1, &err, {{"passphrase", "wrong guess"}});
+        QTRY_VERIFY(jobs.job(bad)->done());
+        QCOMPARE(jobs.job(bad)->state, QString("failed"));
+        QVERIFY(!QJsonDocument(jobs.toJson()).toJson().contains("wrong guess"));
+    }
+
+    void geliEncryption()
+    {
+        // ada4 already set up for GELI, and optionally unlocked as ada4.eli.
+        auto with = [](bool initialised, bool unlocked) {
+            RawInputs in = inputs();
+            if (initialised)
+                in.fstyp.insert("ada4", "geli");
+            if (unlocked)
+                in.geomXml.replace("</mesh>", "<class id=\"k9\"><name>ELI</name><geom id=\"ge\"><name>ada4.eli</name><rank>2</rank><config></config>"
+                                              + consumer("p_ada4") + provider("p_ada4eli", "ada4.eli", 1024000016896LL, "") + "</geom></class></mesh>");
+            return in;
+        };
+        const Topology t = buildTopology(inputs());
+        auto why = [](const Topology &topo, const QString &op, const QString &node) {
+            const Plan p = makePlan(topo, op, node, {}, PlanContext());
+            return p.steps.isEmpty() ? p.blockers.join(' ') : QString("<executable>");
+        };
+
+        // Set up: the passphrase is asked for twice at execution and passed on stdin; no step carries it.
+        Plan p = makePlan(t, "geli.init", "disk:ada4", {}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("ada4"));
+        QCOMPARE(p.secrets.size(), 1);
+        QVERIFY(p.secrets[0].confirm);
+        QCOMPARE(p.steps[0].argv, QStringList({"geli", "init", "-s", "4096", "-e", "AES-XTS", "-l", "256", "-J", "-", "ada4"}));
+        QCOMPARE(p.steps[0].stdinSecret, QString("passphrase"));
+        QCOMPARE(p.steps[1].argv, QStringList({"geli", "attach", "-j", "-", "ada4"}));
+        QCOMPARE(p.steps[1].stdinSecret, QString("passphrase"));
+        QVERIFY(!p.warnings.filter("cannot be recovered by anyone").isEmpty());
+        QVERIFY(why(t, "geli.init", "disk:ada0").contains("holds a partition table"));
+        QVERIFY(why(t, "geli.init", "partition:ada0p1").contains("Unmount /boot/efi"));
+        QVERIFY(why(buildTopology(with(true, false)), "geli.init", "disk:ada4").contains("already set up for GELI"));
+        QVERIFY(!makePlan(t, "geli.init", "disk:ada4", {{"sectorsize", "123"}}, PlanContext()).executable());
+
+        // Unlock.
+        const Topology locked = buildTopology(with(true, false));
+        p = makePlan(locked, "geli.attach", "disk:ada4", {}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"geli", "attach", "-j", "-", "ada4"}));
+        QVERIFY(!p.secrets[0].confirm);  // an existing passphrase is asked for once
+        QVERIFY(why(t, "geli.attach", "disk:ada4").contains("does not look like a GELI device"));
+
+        // Lock, and what the unlocked device does to everything else.
+        const Topology open = buildTopology(with(true, true));
+        QVERIFY(why(open, "geli.attach", "disk:ada4").contains("already unlocked as ada4.eli"));
+        QCOMPARE(makePlan(open, "geli.detach", "geom:ada4.eli", {}, PlanContext()).steps[0].argv, QStringList({"geli", "detach", "ada4.eli"}));
+        QVERIFY(why(open, "geli.detach", "disk:ada4").contains("Not an unlocked GELI device"));
+        RawInputs used = with(true, true);
+        used.mounts.push_back({"/dev/ada4.eli", "/mnt", "ufs", {"rw"}, 1, 1, 0});
+        const Topology mounted = buildTopology(used);
+        QVERIFY(why(mounted, "geli.detach", "geom:ada4.eli").contains("Unmount /mnt first"));
+        QVERIFY(why(mounted, "geli.kill", "disk:ada4").contains("Unmount /mnt first"));
+
+        // Destroying the keys: destructive and typed, allowed whether locked or unlocked but idle.
+        p = makePlan(open, "geli.kill", "disk:ada4", {}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"geli", "kill", "ada4"}));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QVERIFY(p.secrets.isEmpty());
+        QVERIFY(makePlan(locked, "geli.kill", "disk:ada4", {}, PlanContext()).executable());
+        QVERIFY(why(t, "geli.kill", "disk:ada4").contains("does not look like a GELI device"));
+
+        RawInputs bare = inputs();
+        bare.capabilities = {QJsonObject{{"id", "geom.eli"}, {"available", false}, {"detail", "Missing: geom_eli.ko."}, {"hint", "base"}}};
+        QVERIFY(why(buildTopology(bare), "geli.init", "disk:ada4").contains("Missing: geom_eli.ko"));
+
+        auto ops = [](const Topology &topo, const QString &node) {
+            QStringList l;
+            for (const Action &a : actionsFor(topo, node))
+                if (a.op.startsWith("geli."))
+                    l << a.op + (a.advanced ? "(advanced)" : "");
+            return l;
+        };
+        QCOMPARE(ops(t, "disk:ada4"), QStringList{"geli.init(advanced)"});
+        QCOMPARE(ops(locked, "disk:ada4"), QStringList({"geli.attach", "geli.kill(advanced)"}));
+        QCOMPARE(ops(open, "disk:ada4"), QStringList{"geli.kill(advanced)"});
+        QCOMPARE(ops(open, "geom:ada4.eli"), QStringList{"geli.detach"});
+        QVERIFY(ops(t, "disk:ada0").isEmpty());
+    }
+
     void datasetProperties()
     {
         const Topology t = buildTopology(inputs());

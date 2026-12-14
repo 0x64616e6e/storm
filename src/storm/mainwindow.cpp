@@ -88,7 +88,7 @@ QString kindLabel(const Node &n)
     static const QHash<QString, QString> map{
         {"disk", "Disk"}, {"partition", "Partition"}, {"label", "GEOM label"}, {"geom", "GEOM provider"},
         {"pool", "ZFS pool"}, {"vdev", "ZFS vdev"}, {"dataset", "ZFS dataset"}, {"snapshot", "ZFS snapshot"},
-        {"mount", "Mounted filesystem"}, {"swap", "Active swap"}};
+        {"mount", "Mounted filesystem"}, {"swap", "Active swap"}, {"fstab", "/etc/fstab entry"}};
     return map.value(n.kind, n.kind);
 }
 
@@ -436,12 +436,19 @@ void MainWindow::rebuildTree()
         item->setText(QStringLiteral("%1  (%2)").arg(t.node(m)->name, t.node(m)->str("fstype")));
         mounts->appendRow(item);
     }
+    QStandardItem *boot = section("Boot-time mounts (/etc/fstab)", "section:fstab");
+    for (const QString &e : t.ofKind("fstab")) {
+        QStandardItem *item = makeItem(e);
+        const Node *en = t.node(e);
+        item->setText(QStringLiteral("%1  (%2)%3").arg(en->name, en->str("fstype"), en->attrs.value("missing").toBool() ? "  — device missing" : ""));
+        boot->appendRow(item);
+    }
 
     std::function<void(const QModelIndex &, int)> restore = [&](const QModelIndex &p, int depth) {
         for (int r = 0; r < proxy_->rowCount(p); ++r) {
             const QModelIndex i = proxy_->index(r, 0, p);
             const QString id = i.data(IdRole).toString();
-            const bool open = first ? (depth < 2 && id != "section:mounts") : expanded.contains(id);
+            const bool open = first ? (depth < 2 && id != "section:mounts" && id != "section:fstab") : expanded.contains(id);
             tree_->setExpanded(i, open || !search_->text().isEmpty());
             if (i.data(IdRole).toString() == current_)
                 tree_->selectionModel()->setCurrentIndex(i, QItemSelectionModel::ClearAndSelect);
@@ -563,7 +570,14 @@ void MainWindow::showSummary(const Node &n)
             names << t.node(m)->name;
         addRow(summary_, {"Mounted at", names.join(", ")});
     }
-    if (n.kind != "mount" && n.kind != "snapshot" && n.kind != "dataset" && n.kind != "pool" && n.kind != "vdev"
+    const QStringList boot = fstabOf(t, n.id);
+    if (!boot.isEmpty()) {
+        QStringList names;
+        for (const QString &e : boot)
+            names << t.node(e)->name;
+        addRow(summary_, {"In /etc/fstab", names.join(", ")});
+    }
+    if (n.kind != "mount" && n.kind != "fstab" && n.kind != "snapshot" && n.kind != "dataset" && n.kind != "pool" && n.kind != "vdev"
         && n.kind != "swap" && contentOf(t, n.id).isEmpty() && !n.attrs.contains("table"))
         addRow(summary_, {"Detected content", "Unknown — not necessarily empty"});
     fitColumns(summary_);
@@ -861,6 +875,8 @@ void MainWindow::renderPlan()
     };
     list("Changes", p.changes, nullptr);
     list(QStringLiteral("Affected objects (%1)").arg(p.affected.size()), p.affected, nullptr);
+    if (!p.preview.isEmpty())
+        h += QStringLiteral("<p><b>Exact file change</b></p><pre>%1</pre>").arg(esc(p.preview));
     list("Warnings", p.warnings, kAmber);
     for (const Step &s : p.steps)
         if (!s.cancelSafe)
@@ -868,7 +884,7 @@ void MainWindow::renderPlan()
     if (showCommands_->isChecked() && !p.steps.isEmpty()) {
         h += "<p><b>Commands, run by stormd in this order (argument vectors, no shell)</b></p><ol>";
         for (const Step &s : p.steps)
-            h += QStringLiteral("<li>%1<br><code>%2</code>%3</li>").arg(esc(s.description), esc(quoteArgv(s.argv)),
+            h += QStringLiteral("<li>%1<br><code>%2</code>%3</li>").arg(esc(s.description), esc(s.argv.isEmpty() ? QStringLiteral("(no command: stormd edits the file itself, as shown above)") : quoteArgv(s.argv)),
                      s.cancelSafe ? QString() : QStringLiteral("<br><i>Cannot be interrupted once started.</i>"));
         h += "</ol>";
     }
@@ -900,7 +916,7 @@ void MainWindow::showJobs()
             QStringList argv;
             for (const QJsonValue &a : s["argv"].toArray())
                 argv << a.toString();
-            auto *step = new QTreeWidgetItem(row, {quoteArgv(argv), s["ran"].toBool() ? QStringLiteral("exit %1").arg(s["exitCode"].toInt()) : "not run",
+            auto *step = new QTreeWidgetItem(row, {argv.isEmpty() ? s["description"].toString() : quoteArgv(argv), s["ran"].toBool() ? QStringLiteral("exit %1").arg(s["exitCode"].toInt()) : "not run",
                                                    "", when(s["started"]), when(s["finished"]), !s["error"].toString().isEmpty() ? s["error"].toString() : s["savedTo"].toString().isEmpty() ? QString() : "saved to " + s["savedTo"].toString()});
             for (const char *stream : {"stdout", "stderr"})
                 for (const QString &l : s[stream].toString().split('\n', Qt::SkipEmptyParts))

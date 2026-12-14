@@ -29,6 +29,7 @@ struct RawInputs {
     QString camDevlist;                   // camcontrol devlist -v (empty if not permitted)
     QHash<QString, QString> fstyp;        // provider name -> fstyp(8) result
     QHash<QString, QJsonObject> health;   // disk name -> health object
+    QString fstab;                        // contents of /etc/fstab
     bool privileged = false;
     QStringList errors;
 };

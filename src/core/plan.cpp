@@ -2,6 +2,7 @@
 
 #include "capabilities.h"
 #include "format.h"
+#include "fstab.h"
 
 #include <QRegularExpression>
 
@@ -24,7 +25,7 @@ QJsonObject Plan::toJson() const
     for (const Fact &f : facts)
         fs.append(QJsonArray{f.label, f.value});
     for (const Step &s : steps)
-        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}, {"capture", s.capture}});
+        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}, {"capture", s.capture}, {"edit", s.edit}});
     QJsonObject fp;
     for (auto i = fingerprints.begin(); i != fingerprints.end(); ++i)
         fp[i.key()] = i.value();
@@ -32,7 +33,7 @@ QJsonObject Plan::toJson() const
             {"danger", static_cast<int>(danger)}, {"facts", fs}, {"changes", toArray(changes)},
             {"affected", toArray(affected)}, {"warnings", toArray(warnings)},
             {"blockers", toArray(blockers)}, {"steps", ss}, {"confirmPrompt", confirmPrompt},
-            {"confirmToken", confirmToken}, {"fingerprints", fp}, {"locks", toArray(locks)},
+            {"confirmToken", confirmToken}, {"preview", preview}, {"fingerprints", fp}, {"locks", toArray(locks)},
             {"generation", static_cast<qint64>(generation)}, {"requestedBy", requestedBy},
             {"created", created.toString(Qt::ISODate)}};
 }
@@ -53,9 +54,10 @@ Plan Plan::fromJson(const QJsonObject &o)
     p.warnings = toList(o["warnings"]);
     p.blockers = toList(o["blockers"]);
     for (const QJsonValue &s : o["steps"].toArray())
-        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true), s["capture"].toString()});
+        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true), s["capture"].toString(), s["edit"].toObject()});
     p.confirmPrompt = o["confirmPrompt"].toString();
     p.confirmToken = o["confirmToken"].toString();
+    p.preview = o["preview"].toString();
     const QJsonObject fp = o["fingerprints"].toObject();
     for (auto i = fp.begin(); i != fp.end(); ++i)
         p.fingerprints[i.key()] = i.value().toString();
@@ -176,6 +178,8 @@ void describeBacking(const Topology &t, const QString &id, Plan &p)
 // ---- Actions ---------------------------------------------------------------
 
 static QString tableObstacle(const Topology &t, const Node &n);
+static QString fstabAddObstacle(const Topology &t, const Node &n);
+static QString fstabRemoveObstacle(const Node &n);
 
 QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
 {
@@ -184,6 +188,11 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
     if (!n)
         return out;
 
+    auto fstabRemoveAction = [&](const QString &entryId) {
+        const Node *e = t.node(entryId);
+        const QString why = fstabRemoveObstacle(*e);
+        out.push_back({"fstab.remove", entryId, QStringLiteral("Remove %1 from /etc/fstab").arg(e->name), why.isEmpty(), why, {}});
+    };
     auto unmountAction = [&](const QString &mountId) {
         const Node *m = t.node(mountId);
         const QString why = unmountObstacle(t, *m);
@@ -204,7 +213,24 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
             const QString why = tableObstacle(t, *n);
             out.push_back({"gpart.destroy", nodeId, "Destroy partition table", why.isEmpty(), why, {}});
         }
+        const QStringList entries = fstabOf(t, nodeId);
+        const QString content = contentOf(t, nodeId);
+        if (entries.isEmpty() && (!content.isEmpty() || !n->attrs.value("table").isObject())) {
+            const QString why = fstabAddObstacle(t, *n);
+            if (content == "swap")
+                out.push_back({"fstab.add", nodeId, "Use as swap at boot (add to /etc/fstab)", why.isEmpty(), why, {}});
+            else
+                out.push_back({"fstab.add", nodeId, "Mount at boot (add to /etc/fstab)", why.isEmpty(), why,
+                               {{"mountpoint", "Mount point (existing directory)", "string", ""},
+                                {"options", "Mount options", "string", "rw"}}});
+        }
+        for (const QString &e : entries)
+            fstabRemoveAction(e);
+    } else if (n->kind == "fstab") {
+        fstabRemoveAction(nodeId);
     } else if (n->kind == "dataset") {
+        for (const QString &e : fstabOf(t, nodeId))
+            fstabRemoveAction(e);
         if (n->str("mounted") == "yes") {
             for (const QString &m : mountsOf(t, nodeId))
                 unmountAction(m);
@@ -405,6 +431,9 @@ static void guardDestructive(const Topology &t, const Node &n, Plan &p)
     p.facts.push_back({"In use", busy.isEmpty() ? QStringLiteral("No") : QStringLiteral("Yes")});
     p.blockers << busy;
     for (const QString &id : all) {
+        if (t.node(id)->kind == "fstab")
+            p.warnings << QStringLiteral("/etc/fstab still lists %1 (%2). Remove that entry too, or the next boot may stop in single-user mode.")
+                              .arg(t.node(id)->str("device"), t.node(id)->name);
         const QString type = t.node(id)->str("type");
         if (type == "efi" || type == "freebsd-boot" || type == "bios-boot")
             p.warnings << QStringLiteral("%1 is a boot partition (%2). If this machine boots from this device it will no longer start.")
@@ -453,6 +482,151 @@ static void planDestroyTable(const Topology &t, const Node &n, Plan &p)
     p.steps.push_back({"Destroy the partition table", {"gpart", "destroy", "-F", n.name}, false, {}});
 }
 
+// ---- /etc/fstab ------------------------------------------------------------
+
+// The device path to write into fstab: a label that survives disks being
+// added or reordered when there is one. `how` is empty for a raw device name.
+static QString stableDevice(const Topology &t, const Node &n, QString *how)
+{
+    if (n.kind == "label") {
+        *how = "GEOM label";
+        return "/dev/" + n.name;
+    }
+    static const QStringList order{"gpt", "ufs", "msdosfs", "ext2fs", "ntfs", "iso9660", "ufsid", "gptid"};
+    QString best;
+    int rank = order.size();
+    for (const QString &a : t.above(n.id)) {
+        const Node *l = t.node(a);
+        const int r = l->kind == "label" ? order.indexOf(l->name.section('/', 0, 0)) : -1;
+        if (r >= 0 && r < rank) {
+            rank = r;
+            best = l->name;
+        }
+    }
+    if (best.isEmpty()) {
+        how->clear();
+        return "/dev/" + n.name;
+    }
+    *how = rank == 0 ? "GPT partition label" : rank >= 6 ? "unique id" : "filesystem label";
+    return "/dev/" + best;
+}
+
+static QString fstabAddObstacle(const Topology &t, const Node &n)
+{
+    const QStringList have = fstabOf(t, n.id);
+    if (!have.isEmpty())
+        return QStringLiteral("Already listed in /etc/fstab (%1).").arg(names(t, have).join(", "));
+    const QString c = contentOf(t, n.id);
+    if (c == "swap")
+        return {};
+    if (c == "zfs-member")
+        return "ZFS datasets are mounted at boot through their mountpoint property, not /etc/fstab.";
+    if (c.isEmpty())
+        return n.attrs.value("table").isObject() ? QStringLiteral("This device holds a partition table; choose one of its partitions.")
+                                                 : QStringLiteral("No recognised filesystem on this provider.");
+    if (!kNativeFs.contains(c))
+        return QStringLiteral("STORM cannot write fstab entries for '%1' filesystems yet.").arg(c);
+    return {};
+}
+
+static void planFstabAdd(const Topology &t, const Node &n, const QJsonObject &params, const PlanContext &ctx, Plan &p)
+{
+    const QString fs = contentOf(t, n.id);
+    const bool swap = fs == "swap";
+    const QString mp = params.value("mountpoint").toString();
+    const QString options = swap ? QStringLiteral("sw") : params.value("options").toString(QStringLiteral("rw"));
+    p.title = swap ? QStringLiteral("Use %1 as swap at every boot").arg(n.name)
+                   : QStringLiteral("Mount %1 at %2 at every boot").arg(n.name, mp.isEmpty() ? QStringLiteral("…") : mp);
+    p.danger = Danger::Caution;
+    p.locks << "file:/etc/fstab";
+    if (!isProvider(n)) {
+        p.blockers << "Only disks, partitions and GEOM providers can be added to /etc/fstab.";
+        return;
+    }
+    const QString why = fstabAddObstacle(t, n);
+    if (!why.isEmpty())
+        p.blockers << why;
+    if (!swap) {
+        static const QRegularExpression okPath(QStringLiteral("^/[^\\x00-\\x1f#]*$"));
+        static const QRegularExpression okOptions(QStringLiteral("^[A-Za-z0-9_=.:/+-]+(,[A-Za-z0-9_=.:/+-]+)*$"));
+        if (!okPath.match(mp).hasMatch() || mp.contains("/../") || mp.endsWith("/.."))
+            p.blockers << "The mount point must be an absolute path.";
+        else if (t.contains("fstab:" + mp))
+            p.blockers << QStringLiteral("/etc/fstab already has an entry for %1.").arg(mp);
+        else if (ctx.dirExists && !ctx.dirExists(mp))
+            p.blockers << QStringLiteral("%1 is not an existing directory. STORM does not create mount points.").arg(mp);
+        if (!okOptions.match(options).hasMatch())
+            p.blockers << "Mount options must be a comma-separated list such as rw,noatime.";
+    }
+    QString how;
+    FstabEntry e;
+    e.device = stableDevice(t, n, &how);
+    e.mountpoint = swap ? QStringLiteral("none") : mp;
+    e.fstype = fs;
+    e.options = options;
+    e.dump = e.pass = (fs == "ufs" || fs == "msdosfs") ? 2 : 0;
+
+    describeBacking(t, n.id, p);
+    p.facts.push_back({"Content", fs.isEmpty() ? QStringLiteral("unknown") : fs});
+    p.facts.push_back({"Named in fstab as", how.isEmpty() ? e.device + " (raw device name)" : QStringLiteral("%1 (%2)").arg(e.device, how)});
+    if (how.isEmpty())
+        p.warnings << QStringLiteral("%1 has no label, so the entry uses its raw device name. Raw names can change when disks "
+                                     "are added, removed or reordered; the entry would then point at the wrong device or at nothing.").arg(n.name);
+    bool removable = false;
+    for (const QString &d : rootDisks(t, n.id))
+        removable = removable || t.node(d)->str("transport") == "USB";
+    if (removable && !e.hasOption("noauto") && !e.hasOption("failok"))
+        p.warnings << "This is a USB device. If it is not attached at boot, startup stops in single-user mode; "
+                      "add noauto or failok to the options to avoid that.";
+    if (fs == "ext2fs")
+        p.warnings << "FreeBSD's native ext2fs driver does not replay journals and refuses filesystems with unsupported ext4 features.";
+    if (!p.blockers.isEmpty())
+        return;
+
+    const QString line = Fstab::format(e);
+    p.preview = "/etc/fstab\n+ " + line;
+    p.changes << "Add one line to /etc/fstab; nothing else in the file is touched";
+    p.changes << (swap ? "Swap is not turned on now; it starts at the next boot"
+                       : "Nothing is mounted now; the filesystem is mounted at the next boot");
+    p.changes << "A copy of the current /etc/fstab is saved by stormd first";
+    p.steps.push_back({"Add the entry to /etc/fstab", {}, true, {}, QJsonObject{{"action", "add"}, {"line", line}}});
+}
+
+static QString fstabRemoveObstacle(const Node &n)
+{
+    return n.str("mountpoint") == "/" ? QStringLiteral("The entry for the root filesystem cannot be removed here.") : QString();
+}
+
+static void planFstabRemove(const Node &n, Plan &p)
+{
+    p.title = QStringLiteral("Remove %1 from /etc/fstab").arg(n.name);
+    p.danger = Danger::Caution;
+    p.locks << "file:/etc/fstab";
+    if (n.kind != "fstab") {
+        p.blockers << "Not an /etc/fstab entry.";
+        return;
+    }
+    const QString why = fstabRemoveObstacle(n);
+    if (!why.isEmpty())
+        p.blockers << why;
+    p.facts.push_back({"Entry", QStringLiteral("line %1: %2").arg(n.num("line")).arg(n.str("raw").simplified())});
+    const QString mp = n.str("mountpoint");
+    if (n.str("fstype") == "swap")
+        p.warnings << "The system will start without this swap space from the next boot.";
+    for (const char *sys : {"/usr", "/var", "/tmp", "/boot", "/etc", "/home"})
+        if (mp == sys || mp.startsWith(QString(sys) + '/')) {
+            p.warnings << QStringLiteral("%1 is part of the running system. Without this entry it is not mounted at the next boot.").arg(mp);
+            break;
+        }
+    if (!p.blockers.isEmpty())
+        return;
+    p.preview = "/etc/fstab\n- " + n.str("raw");
+    p.changes << QStringLiteral("Remove line %1 from /etc/fstab; nothing else in the file is touched").arg(n.num("line"));
+    p.changes << "Anything mounted or swapped on now stays that way until it is unmounted or the system restarts";
+    p.changes << "A copy of the current /etc/fstab is saved by stormd first";
+    p.steps.push_back({"Remove the entry from /etc/fstab", {}, true, {}, QJsonObject{{"action", "remove"}, {"line", n.str("raw")}}});
+}
+
 static void planScrub(const Node &n, Plan &p)
 {
     p.title = QStringLiteral("Scrub pool %1").arg(n.name);
@@ -490,6 +664,8 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "zfs.snapshot") planSnapshot(t, *n, params, p);
     else if (op == "zpool.scrub") planScrub(*n, p);
     else if (op == "gpart.destroy") planDestroyTable(t, *n, p);
+    else if (op == "fstab.add") planFstabAdd(t, *n, params, ctx, p);
+    else if (op == "fstab.remove") planFstabRemove(*n, p);
     else {
         p.title = op;
         p.blockers << QStringLiteral("Unknown operation '%1'.").arg(op);
@@ -524,7 +700,7 @@ QString validatePlan(const Plan &reviewed, const Topology &fresh, const PlanCont
     if (now.steps.size() != reviewed.steps.size())
         return "The required commands changed after the plan was reviewed.";
     for (int i = 0; i < now.steps.size(); ++i)
-        if (now.steps[i].argv != reviewed.steps[i].argv)
+        if (now.steps[i].argv != reviewed.steps[i].argv || now.steps[i].edit != reviewed.steps[i].edit)
             return "The required commands changed after the plan was reviewed.";
     return {};
 }

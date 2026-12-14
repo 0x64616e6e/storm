@@ -65,6 +65,8 @@ private:
 QString contentOf(const Topology &t, const QString &id);
 // Mount nodes that directly use this provider (through its labels) or dataset.
 QStringList mountsOf(const Topology &t, const QString &id);
+// /etc/fstab entries that refer to this provider (through its labels) or dataset.
+QStringList fstabOf(const Topology &t, const QString &id);
 // Physical roots (kind "disk") underneath a node.
 QStringList rootDisks(const Topology &t, const QString &id);
 

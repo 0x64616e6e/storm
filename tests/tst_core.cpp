@@ -2,6 +2,7 @@
 // inputs, layout, warnings, planning, validation, and the job runner (which
 // only ever runs /bin/echo, /usr/bin/false and /bin/sleep here).
 #include "core/build.h"
+#include "core/fstab.h"
 #include "core/layout.h"
 #include "core/plan.h"
 #include "stormd/jobs.h"
@@ -112,6 +113,13 @@ RawInputs inputs()
                  {"devfs", "/dev", "devfs", {"rw"}, 0, 0, 0},
                  {"rootpool/ROOT", "/", "zfs", {"rw"}, 1000, 100, 900}};
     in.fstyp.insert("ada1p1", "msdosfs");
+    in.fstab = "# Device\tMountpoint\tFStype\tOptions\tDump\tPass#\n"
+               "/dev/gpt/efi-ada0\t\t/boot/efi\tmsdosfs\trw\t\t2\t2\n"
+               "/dev/ada0p2   none  swap sw 0 0\n"
+               "\n"
+               "# old data disk, long gone\n"
+               "/dev/ada9p1 /data ufs rw 2 2\n"
+               "none /var/run/user tmpfs rw 0 0\n";
     in.privileged = true;
     return in;
 }
@@ -395,6 +403,166 @@ private slots:
         RawInputs anon = in;
         anon.geomXml.replace("<ident>USB123</ident>", "");
         QCOMPARE(makePlan(buildTopology(anon), "gpart.destroy", "disk:da0", {}, ctx()).confirmToken, QString("da0"));
+    }
+
+    // ---- /etc/fstab ----
+
+    void fstabIsPreservedByteForByte()
+    {
+        const QString text = inputs().fstab;
+        Fstab f = Fstab::parse(text);
+        QCOMPARE(f.text(), text);
+        QCOMPARE(Fstab::parse("a b c").text(), QString("a b c"));  // no final newline stays that way
+        QCOMPARE(Fstab::parse("").text(), QString(""));
+        int entries = 0;
+        for (const Fstab::Line &l : f.lines())
+            entries += l.isEntry;
+        QCOMPARE(entries, 4);
+        QCOMPARE(f.lines()[2].entry.device, QString("/dev/ada0p2"));
+        QVERIFY(f.lines()[2].entry.isSwap());
+
+        // Adding touches nothing else; removing the same line restores the original exactly.
+        FstabEntry e{"/dev/gpt/data", "/mnt/my disk", "ufs", "rw,noatime", 2, 2};
+        QString err;
+        QVERIFY(f.add(e, &err));
+        const QString line = "/dev/gpt/data\t/mnt/my\\040disk\tufs\trw,noatime\t2\t2";
+        QCOMPARE(f.text(), text + line + "\n");
+        QCOMPARE(Fstab::parse(line).lines()[0].entry.mountpoint, QString("/mnt/my disk"));
+        QVERIFY(!f.add(e, &err));
+        QVERIFY(err.contains("already has an entry"));
+        QVERIFY(f.removeLine(line, &err));
+        QCOMPARE(f.text(), text);
+        QVERIFY(!f.removeLine(line, &err));
+        QVERIFY(!f.removeLine("/dev/ada0p2 none swap sw 0 0", &err));  // spacing differs from the file: not the same line
+    }
+
+    void fstabEntriesJoinTheTopology()
+    {
+        const Topology t = buildTopology(inputs());
+        QCOMPARE(fstabOf(t, "partition:ada0p1"), QStringList{"fstab:/boot/efi"});  // through its GPT label
+        QCOMPARE(t.below("fstab:swap on /dev/ada0p2"), QStringList{"partition:ada0p2"});
+        QVERIFY(t.node("fstab:/data")->attrs["missing"].toBool());
+        QVERIFY(!t.node("fstab:/var/run/user")->attrs["missing"].toBool());  // tmpfs has no device to miss
+        QVERIFY(t.node("mount:/boot/efi")->str("persistent").startsWith("yes"));
+        bool warned = false;
+        for (const Warning &w : topologyWarnings(t))
+            warned = warned || (w.text.contains("refers to /dev/ada9p1") && w.text.contains("single-user"));
+        QVERIFY(warned);
+        // Destroying a disk that fstab still points at says so.
+        QVERIFY(!makePlan(t, "gpart.destroy", "disk:ada0", {}, ctx()).warnings.filter("/etc/fstab still lists").isEmpty());
+    }
+
+    void fstabPlans()
+    {
+        const Topology t = buildTopology(inputs());
+        Plan p = makePlan(t, "fstab.add", "partition:da0s1", {{"mountpoint", "/media/stick"}, {"options", "rw"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        const QString line = "/dev/msdosfs/STICK\t/media/stick\tmsdosfs\trw\t2\t2";  // the label, not da0s1
+        QCOMPARE(p.steps.size(), 1);
+        QVERIFY(p.steps[0].argv.isEmpty());
+        QCOMPARE(p.steps[0].edit, (QJsonObject{{"action", "add"}, {"line", line}}));
+        QCOMPARE(p.preview, "/etc/fstab\n+ " + line);
+        QVERIFY(p.locks.contains("file:/etc/fstab"));
+        QVERIFY(!p.warnings.filter("USB device").isEmpty());
+        QVERIFY(validatePlan(p, t, ctx()).isEmpty());
+        QCOMPARE(Plan::fromJson(p.toJson()).steps[0].edit, p.steps[0].edit);
+        QCOMPARE(Plan::fromJson(p.toJson()).preview, p.preview);
+
+        p = makePlan(t, "fstab.add", "partition:da0s1", {{"mountpoint", "/media/stick"}, {"options", "rw,noauto"}}, ctx());
+        QVERIFY(p.executable() && p.warnings.filter("USB device").isEmpty());
+        for (const char *bad : {"rw;reboot", "rw noauto", "", "rw,,ro", "rw\t0\t0\n/dev/x"})
+            QVERIFY2(!makePlan(t, "fstab.add", "partition:da0s1", {{"mountpoint", "/media/stick"}, {"options", bad}}, ctx()).executable(), bad);
+        for (const char *bad : {"", "relative", "/nonexistent", "/mnt #x", "/boot/efi"})
+            QVERIFY2(!makePlan(t, "fstab.add", "partition:da0s1", {{"mountpoint", bad}}, ctx()).executable(), bad);
+
+        // No label: the raw name is used, with a warning.
+        p = makePlan(t, "fstab.add", "partition:ada1p1", {{"mountpoint", "/mnt"}}, ctx());
+        QVERIFY(p.executable());
+        QVERIFY(p.steps[0].edit["line"].toString().startsWith("/dev/ada1p1\t/mnt\tmsdosfs\trw\t"));
+        QVERIFY(!p.warnings.filter("raw device name").isEmpty());
+
+        p = makePlan(t, "fstab.add", "partition:ada1p2", {}, ctx());
+        QCOMPARE(p.steps[0].edit["line"].toString(), QString("/dev/ada1p2\tnone\tswap\tsw\t0\t0"));
+
+        QVERIFY(makePlan(t, "fstab.add", "partition:ada0p1", {{"mountpoint", "/mnt"}}, ctx()).blockers.join(' ').contains("Already listed"));
+        QVERIFY(!makePlan(t, "fstab.add", "partition:ada0p3", {{"mountpoint", "/mnt"}}, ctx()).executable());
+
+        p = makePlan(t, "fstab.remove", "fstab:/data", {}, ctx());
+        QVERIFY(p.executable());
+        QCOMPARE(p.steps[0].edit, (QJsonObject{{"action", "remove"}, {"line", "/dev/ada9p1 /data ufs rw 2 2"}}));
+        QCOMPARE(p.danger, Danger::Caution);
+        QVERIFY(!makePlan(t, "fstab.remove", "fstab:/boot/efi", {}, ctx()).warnings.filter("running system").isEmpty());
+        RawInputs root = inputs();
+        root.fstab += "/dev/ada0p9\t/\tufs\trw\t1\t1\n";
+        QVERIFY(!makePlan(buildTopology(root), "fstab.remove", "fstab:/", {}, ctx()).executable());
+
+        auto ops = [&](const QString &node) {
+            QStringList l;
+            for (const Action &a : actionsFor(t, node))
+                l << a.op + (a.enabled ? "" : "!");
+            return l;
+        };
+        QVERIFY(ops("partition:ada0p1").contains("fstab.remove"));
+        QVERIFY(ops("partition:da0s1").contains("fstab.add"));
+        QVERIFY(ops("partition:ada1p2").contains("fstab.add"));
+        QVERIFY(ops("partition:ada0p3").contains("fstab.add!"));
+        QVERIFY(!ops("disk:ada0").contains("fstab.add") && !ops("disk:ada0").contains("fstab.add!"));
+        QCOMPARE(ops("fstab:/data"), QStringList{"fstab.remove"});
+    }
+
+    void fstabEditsAreAppliedByTheDaemonWithABackup()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("fstab");
+        const QByteArray original = inputs().fstab.toUtf8();
+        {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(original);
+            f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::ReadOther);
+        }
+        auto read = [&] {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("<unreadable>");
+        };
+        Journal journal(dir.filePath("audit.jsonl"));
+        JobManager jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
+                        [](const Plan &, const Topology &) { return QString(); }, &journal);
+        jobs.setFstabPath(path);
+        auto run = [&](const QString &action, const QString &line) {
+            Plan p;
+            p.title = "t";
+            p.steps = {{"Edit fstab", {}, true, {}, QJsonObject{{"action", action}, {"line", line}}}};
+            QString err;
+            const QString id = jobs.submit(p, "u", 1, &err);
+            [&] { QTRY_VERIFY(jobs.job(id)->done()); }();
+            return *jobs.job(id);
+        };
+        const QString line = "/dev/msdosfs/STICK\t/media/stick\tmsdosfs\trw,noauto\t2\t2";
+
+        Job added = run("add", line);
+        QCOMPARE(added.state, QString("succeeded"));
+        QCOMPARE(read(), original + line.toUtf8() + "\n");
+        QFile backup(added.steps[0].savedTo);
+        QVERIFY(backup.open(QIODevice::ReadOnly));
+        QCOMPARE(backup.readAll(), original);
+        QVERIFY(QFile(path).permissions() & QFile::ReadOther);  // still world-readable, as before
+
+        // A second identical add, a malformed line and an unknown action change nothing.
+        const QByteArray withEntry = read();
+        for (const auto &bad : {qMakePair(QString("add"), line), qMakePair(QString("add"), QString("garbage")),
+                                qMakePair(QString("add"), line + "\n/dev/evil\t/x\tufs\trw\t0\t0"),
+                                qMakePair(QString("truncate"), QString())}) {
+            const Job j = run(bad.first, bad.second);
+            QCOMPARE(j.state, QString("failed"));
+            QVERIFY2(j.error.contains("was not changed"), qPrintable(j.error));
+            QCOMPARE(read(), withEntry);
+        }
+
+        QCOMPARE(run("remove", line).state, QString("succeeded"));
+        QCOMPARE(read(), original);
+        QCOMPARE(run("remove", line).state, QString("failed"));  // already gone: someone else changed the file
+        QCOMPARE(read(), original);
     }
 
     void backupStepMustReachDiskBeforeAnythingElseRuns()

@@ -3,6 +3,8 @@
 #include "build.h"
 #include "runner.h"
 
+#include <QFile>
+
 #include <sys/param.h>
 #include <sys/module.h>
 #include <sys/mount.h>
@@ -92,6 +94,11 @@ RawInputs Collector::collect()
     in.privileged = geteuid() == 0;
     in.geomXml = readSysctl("kern.geom.confxml", in.errors);
     in.mounts = readMounts();
+    {
+        QFile f("/etc/fstab");
+        if (f.open(QIODevice::ReadOnly))
+            in.fstab = QString::fromUtf8(f.readAll());
+    }
 
     // Only talk to ZFS when the module is already loaded: running zpool(8) as
     // root would otherwise load it as a side effect of merely looking.

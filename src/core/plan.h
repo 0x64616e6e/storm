@@ -18,6 +18,9 @@ struct Step {
     QStringList argv;       // executed directly, never through a shell
     bool cancelSafe = true; // false: must not be interrupted once started
     QString capture;        // non-empty: stormd saves this step's stdout to a backup file with this label
+    // Non-empty: not a command. stormd edits /etc/fstab itself, after saving a copy:
+    // {"action": "add" | "remove", "line": "<fstab line>"}
+    QJsonObject edit;
 };
 
 struct Fact {
@@ -35,6 +38,7 @@ struct Plan {
     QStringList blockers;   // non-empty: the plan cannot be executed
     QVector<Step> steps;
     QString confirmPrompt, confirmToken;  // token must be typed for destructive plans
+    QString preview;                      // exact text changes to configuration files, diff style
     QMap<QString, QString> fingerprints;  // node id -> Topology::fingerprint at planning time
     QStringList locks;                    // node ids held exclusively while running
     quint64 generation = 0;

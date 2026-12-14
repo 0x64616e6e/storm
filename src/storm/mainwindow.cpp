@@ -196,6 +196,14 @@ MainWindow::MainWindow(Backend *backend, QWidget *parent) : QMainWindow(parent),
         l->addWidget(map_);
         l->addWidget(partTable_);
         connect(map_, &PartitionMap::regionActivated, this, &MainWindow::select);
+        // Clicking free space starts "Add partition" there.
+        connect(map_, &PartitionMap::freeSpaceActivated, this, [this](qint64 start) {
+            for (const Action &a : actionsFor(b_->topology(), tableOwner_))
+                if (a.op == "gpart.add" && a.enabled)
+                    for (const QString &choice : a.params.value(0).choices)
+                        if (choice.section(QLatin1Char(' '), 0, 0).toLongLong() == start)
+                            startAction(a, {{"region", choice}});
+        });
         connect(partTable_, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem *i) {
             if (!i->data(0, IdRole).toString().isEmpty())
                 select(i->data(0, IdRole).toString());
@@ -593,6 +601,7 @@ void MainWindow::showStructure(const Node &n)
         for (const QString &b : t.below(n.id))
             if (t.node(b)->attrs.contains("table"))
                 tableOwner = b;
+    tableOwner_ = tableOwner;
     if (!tableOwner.isEmpty()) {
         const Layout l = partitionLayout(t, tableOwner);
         map_->setLayoutData(t, l, n.id);
@@ -790,7 +799,7 @@ void MainWindow::showOperations(const Node &n)
     }
 }
 
-void MainWindow::startAction(const Action &a)
+void MainWindow::startAction(const Action &a, const QJsonObject &preset)
 {
     QJsonObject params;
     if (!a.params.isEmpty()) {
@@ -798,7 +807,9 @@ void MainWindow::startAction(const Action &a)
         dlg.setWindowTitle(a.title);
         auto *form = new QFormLayout(&dlg);
         QVector<QWidget *> editors;
-        for (const ParamSpec &p : a.params) {
+        for (ParamSpec p : a.params) {
+            if (preset.contains(p.name))
+                p.def = preset.value(p.name);
             if (p.type == "bool") {
                 auto *cb = new QCheckBox(p.label);
                 cb->setChecked(p.def.toBool());

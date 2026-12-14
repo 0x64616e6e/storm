@@ -14,6 +14,7 @@ public:
 
 signals:
     void regionActivated(const QString &nodeId);
+    void freeSpaceActivated(qint64 startSector);
 
 protected:
     void paintEvent(QPaintEvent *) override;

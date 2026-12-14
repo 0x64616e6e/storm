@@ -386,6 +386,15 @@ private slots:
         QVERIFY2(why.contains("Turn off swap on ada0p2"), qPrintable(why));
         QVERIFY2(why.contains("ZFS pool 'tank'"), qPrintable(why));
         QVERIFY2(!why.contains("/tank/home"), qPrintable(why));  // covered by the pool reason
+
+        // A filesystem from another disk mounted inside this pool is not this device's to unmount.
+        RawInputs nested = in;
+        nested.mounts.push_back({"/dev/da0s1", "/tank/stick", "msdosfs", {"rw"}, 1, 1, 0});
+        const Topology nt = buildTopology(nested);
+        QVERIFY(nt.allAbove("partition:ada0p3").contains("mount:/tank/stick"));  // reachable through the hierarchy
+        const QString poolWhy = makePlan(nt, "gpart.delete", "partition:ada0p3", {}, ctx()).blockers.join('\n');
+        QVERIFY2(poolWhy.contains("ZFS pool 'tank'") && !poolWhy.contains("/tank/stick"), qPrintable(poolWhy));
+        QVERIFY(makePlan(nt, "gpart.delete", "partition:da0s1", {}, ctx()).blockers.join('\n').contains("Unmount /tank/stick first"));
         QVERIFY(!busy.warnings.filter("boot partition").isEmpty());
 
         // Members of a gmirror and devices without a table.
@@ -1001,6 +1010,73 @@ private slots:
         QCOMPARE(ops("mount:/tank/home/alice"), QStringList({"unmount", "unmount.force(advanced)"}));
         QCOMPARE(ops("mount:/tank/home"), QStringList({"unmount!", "unmount.tree", "unmount.force(advanced)!"}));
         QCOMPARE(ops("mount:/"), QStringList({"unmount!", "unmount.force(advanced)!"}));
+    }
+
+    void trimAndDiscard()
+    {
+        RawInputs in = inputs();
+        in.deleteMethod = {{"ada4", "DSM_TRIM"}, {"ada1", "NONE"}, {"ada3", "ZERO"}, {"da0", "UNMAP"}};
+        in.fstyp.insert("ada1p2", "ufs");
+        Topology t = buildTopology(in);
+        QCOMPARE(t.node("disk:ada4")->str("trim"), QString("yes"));
+        QCOMPARE(t.node("disk:ada1")->str("trim"), QString("no"));
+        QCOMPARE(t.node("disk:ada3")->str("trim"), QString("no"));  // writing zeroes is not discarding
+        QCOMPARE(t.node("disk:ada0")->str("trim"), QString("unknown"));
+
+        // Everything on a provider: destructive, typed serial, and honest about what TRIM is not.
+        Plan p = makePlan(t, "trim.device", "disk:ada4", {}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("ada4"));
+        QCOMPARE(p.steps[0].argv, QStringList({"trim", "-f", "/dev/ada4"}));
+        QVERIFY(!p.steps[0].cancelSafe);
+        QVERIFY(!p.warnings.filter("not a secure erase").isEmpty());
+        QVERIFY(p.warnings.filter("does not say whether").isEmpty());
+
+        // A device that says it cannot TRIM is refused; one that does not say gets a warning.
+        QVERIFY(makePlan(t, "trim.device", "partition:ada1p2", {}, ctx()).blockers.join(' ').contains("ada1 does not support TRIM (delete method: NONE)"));
+        const Topology silent = buildTopology(inputs());
+        p = makePlan(silent, "trim.device", "disk:ada4", {}, ctx());
+        QVERIFY(p.executable() && !p.warnings.filter("does not say whether it supports TRIM").isEmpty());
+        QVERIFY(makePlan(t, "trim.device", "disk:ada0", {}, ctx()).blockers.join(' ').contains("holds a partition table"));
+        QVERIFY(makePlan(t, "trim.device", "partition:da0s1", {}, ctx()).executable());
+
+        // A free region: exact byte offsets from the table, and never while a partition is in use.
+        RawInputs gap = in;
+        QVERIFY(gap.geomXml.contains("<start>63</start><end>60125183</end>"));
+        gap.geomXml.replace("<start>63</start><end>60125183</end>", "<start>63</start><end>30000000</end>");
+        const Topology gt = buildTopology(gap);
+        Action free;
+        for (const Action &a : actionsFor(gt, "disk:da0"))
+            if (a.op == "trim.free")
+                free = a;
+        QVERIFY(free.enabled && free.advanced);
+        p = makePlan(gt, "trim.free", "disk:da0", {{"region", free.params[0].choices.first()}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"trim", "-f", "-o", "15360000512", "-l", "15424093696", "/dev/da0"}));
+        QCOMPARE(15360000512LL, 30000001LL * 512);                    // first sector after the partition
+        QCOMPARE(15360000512LL + 15424093696LL, 60125184LL * 512);    // up to the end of the table, no further
+        QCOMPARE(p.confirmToken, QString("B123"));
+        QVERIFY(!makePlan(gt, "trim.free", "disk:da0", {{"region", "63 — not free"}}, ctx()).executable());
+        for (const Action &a : actionsFor(t, "disk:ada0"))
+            if (a.op == "trim.free")
+                QVERIFY2(!a.enabled && a.reason.contains("kernel does not allow"), qPrintable(a.reason));
+
+        // Free blocks inside UFS: checked first, so the discard pass has nothing to repair.
+        in.deleteMethod.insert("ada1", "DSM_TRIM");
+        t = buildTopology(in);
+        p = makePlan(t, "ufs.trimfree", "partition:ada1p2", {}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Caution);
+        QCOMPARE(p.steps[0].argv, QStringList({"fsck_ffs", "-f", "-n", "/dev/ada1p2"}));
+        QCOMPARE(p.steps[1].argv, QStringList({"fsck_ffs", "-f", "-E", "-y", "/dev/ada1p2"}));
+        in.mounts.push_back({"/dev/ada1p2", "/mnt", "ufs", {"rw"}, 1, 1, 0});
+        QVERIFY(makePlan(buildTopology(in), "ufs.trimfree", "partition:ada1p2", {}, ctx()).blockers.join(' ').contains("Unmount /mnt first"));
+
+        QStringList ops;
+        for (const Action &a : actionsFor(t, "partition:ada1p2"))
+            ops << a.op + (a.advanced ? "(advanced)" : "");
+        QVERIFY(ops.contains("ufs.trimfree") && ops.contains("trim.device(advanced)"));
     }
 
     void growTuneAndRelabel()

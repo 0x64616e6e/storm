@@ -6,5 +6,5 @@ QT = core concurrent
 HEADERS += topology.h rawinputs.h build.h layout.h capabilities.h plan.h plan_p.h runner.h \
            collect.h engine.h watcher.h protocol.h format.h fstab.h ext.h holders.h
 SOURCES += topology.cpp build.cpp layout.cpp capabilities.cpp plan.cpp runner.cpp \
-           plan_common.cpp plan_mount.cpp plan_zfs.cpp plan_partition.cpp plan_fs.cpp plan_fsmaint.cpp \
+           plan_common.cpp plan_mount.cpp plan_zfs.cpp plan_partition.cpp plan_fs.cpp plan_fsmaint.cpp plan_trim.cpp \
            collect.cpp engine.cpp watcher.cpp format.cpp fstab.cpp ext.cpp holders.cpp

@@ -324,6 +324,18 @@ struct Builder {
                         a["transportSource"] = tr.isEmpty() ? "device name (unverified)" : "CAM";
                         a["health"] = in.health.value(
                             p.name, unknownHealth("No health data has been collected for this device"));
+                        // Whether the device can be told to discard blocks.
+                        const QString method = in.deleteMethod.value(p.name);
+                        static const QStringList none{"NONE", "DISABLE", "DISABLED", "ZERO"};
+                        if (p.name.startsWith("nda") || p.name.startsWith("nvd")) {
+                            a["trim"] = "yes";
+                            a["trimMethod"] = "NVMe deallocate (assumed for NVMe devices)";
+                        } else if (!method.isEmpty()) {
+                            a["trim"] = none.contains(method) ? "no" : "yes";
+                            a["trimMethod"] = method;
+                        } else {
+                            a["trim"] = "unknown";
+                        }
                     }
                     const QString id = t.add(kind, p.name, a);
                     byRef.insert(p.id, id);

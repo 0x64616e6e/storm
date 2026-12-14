@@ -93,6 +93,12 @@ void formatActions(const Topology &t, const Node &n, QVector<Action> &out);
 
 inline QString inUseReasonFor(const Topology &t, const Node &n) { return inUseReasons(t, n).value(0); }
 
+// plan_trim.cpp
+void planTrimDevice(const Topology &t, const Node &n, Plan &p);
+void planTrimFree(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
+void planUfsTrimFree(const Topology &t, const Node &n, Plan &p);
+void trimActions(const Topology &t, const Node &n, QVector<Action> &out);
+
 // plan_fsmaint.cpp
 void planFsLabel(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
 void planUfsGrow(const Topology &t, const Node &n, Plan &p);

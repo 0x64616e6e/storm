@@ -186,7 +186,9 @@ RawInputs Collector::collect()
                 const QString key = QStringLiteral("%1/%2/%3").arg(p.id).arg(p.mediasize).arg(p.config.value("rawuuid"));
                 Cached &slot = fstypCache_[p.name];
                 if (slot.key != key) {
-                    const RunResult r = runCommand({"fstyp", QString::fromLocal8Bit(dev)}, 5000);
+                    // -u: also report what mount(8) cannot mount directly, which is how GELI devices
+                    // and ZFS pool members are recognised at all.
+                    const RunResult r = runCommand({"fstyp", "-u", QString::fromLocal8Bit(dev)}, 5000);
                     slot = {key, r.ok() ? QString::fromUtf8(r.out).trimmed() : QString(), {}};
                     if (slot.fstyp == "ext2fs" && !resolveTool("dumpe2fs").isEmpty()) {
                         const RunResult d = runCommand({"dumpe2fs", "-h", QString::fromLocal8Bit(dev)}, 10000);

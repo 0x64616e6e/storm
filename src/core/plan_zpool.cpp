@@ -185,6 +185,10 @@ void planPoolImport(const Topology &t, const Node &n, const QJsonObject &params,
         argv << "-o" << "readonly=on";
         p.changes << "Import read-only: nothing on the pool can be changed until it is exported and imported normally";
     }
+    if (!params.value("remember").toBool(true)) {
+        argv << "-o" << "cachefile=none";
+        p.changes << "Do not record the pool in the system's pool cache: after a restart it has to be imported by hand";
+    }
     if (!altroot.isEmpty()) {
         argv << "-R" << altroot;
         p.changes << QStringLiteral("Mount its filesystems below %1 instead of at their own mount points, for this import only").arg(altroot);
@@ -331,6 +335,11 @@ void planPoolCreate(const Topology &t, const QJsonObject &params, Plan &p)
     }
     if (ashift != "automatic")
         argv << "-o" << "ashift=" + ashift;
+    // A pool that should not come back by itself after a restart is kept out of the system's pool cache.
+    if (!params.value("remember").toBool(true)) {
+        argv << "-o" << "cachefile=none";
+        p.changes << "Do not record the pool in the system's pool cache: after a restart it has to be imported by hand";
+    }
     if (!mountpoint.isEmpty())
         argv << "-m" << mountpoint;
     argv << name;
@@ -352,7 +361,8 @@ static QVector<ParamSpec> createParams(const Topology &t, const QJsonArray &pres
             {"devices", "Devices (everything on them is destroyed)", "multi", preselected, poolCandidates(t)},
             {"ashift", "Sector size (ashift)", "choice", "12 (4 KiB, right for almost all disks)",
              {"12 (4 KiB, right for almost all disks)", "13 (8 KiB)", "9 (512 bytes)", "automatic"}},
-            {"mountpoint", "Mount point (empty = /<name>)", "string", ""}};
+            {"mountpoint", "Mount point (empty = /<name>)", "string", ""},
+            {"remember", "Import this pool automatically at every start", "bool", true}};
 }
 
 void poolActions(const Topology &t, const QString &nodeId, QVector<Action> &out)
@@ -379,6 +389,7 @@ void poolActions(const Topology &t, const QString &nodeId, QVector<Action> &out)
                        {{"name", "Import under a different name (optional)", "string", ""},
                         {"altroot", "Mount below this directory instead (optional)", "string", ""},
                         {"readonly", "Import read-only", "bool", false},
+                        {"remember", "Import this pool automatically at every start", "bool", true},
                         {"force", "Import even though another system used it last", "bool", false}}});
     } else if (isProvider(*n) && n->kind != "label" && !hasTable(*n) && inUseReasons(t, *n).isEmpty()
                && n->num("size") >= (qint64(64) << 20)) {

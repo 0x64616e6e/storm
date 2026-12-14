@@ -97,6 +97,10 @@ inline QString inUseReasonFor(const Topology &t, const Node &n) { return inUseRe
 QStringList poolCandidates(const Topology &t);
 const Node *candidateDevice(const Topology &t, const QString &choice);
 
+// plan_poolmaint.cpp
+void planPoolMaintenance(const Topology &t, const Node &pool, const QString &op, const QJsonObject &params, Plan &p);
+void poolMaintenanceActions(const Topology &t, const Node &pool, QVector<Action> &out);
+
 // plan_vdev.cpp
 void planVdev(const Topology &t, const Node &n, const QString &op, const QJsonObject &params, Plan &p);
 void vdevActions(const Topology &t, const QString &nodeId, QVector<Action> &out);

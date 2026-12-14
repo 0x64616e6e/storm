@@ -1,6 +1,7 @@
 #include "build.h"
 
 #include "ext.h"
+#include "format.h"
 #include "fstab.h"
 
 #include <QDateTime>
@@ -549,7 +550,30 @@ struct Builder {
                           {"guid", f[8]}, {"autotrim", f[9]}, {"bootfs", f[10]}};
             if (st.contains("status")) a["status"] = jstr(st["status"]).simplified();
             if (st.contains("action")) a["action"] = jstr(st["action"]).simplified();
-            if (st.contains("scan_stats")) a["scan"] = st["scan_stats"];
+            // Further properties, present when the collector asked for them.
+            static const char *extra[] = {"autoexpand", "autoreplace", "failmode", "listsnapshots", "comment"};
+            for (int i = 0; i < 5 && 11 + i < f.size(); ++i)
+                a[extra[i]] = f[11 + i];
+            if (st.contains("scan_stats")) {
+                a["scan"] = st["scan_stats"];
+                // One readable line about the scrub or resilver; field names are those of zpool status -j.
+                const QJsonObject sc = st["scan_stats"].toObject();
+                auto number = [&](const char *k) { return jstr(sc[k]).toLongLong(); };
+                const QString what = jstr(sc["function"]).toLower(), state = jstr(sc["state"]);
+                if (state == "SCANNING") {
+                    const qint64 total = number("to_examine"), done = number("issued");
+                    const bool paused = number("scrub_pause") != 0;
+                    a["scanSummary"] = QStringLiteral("%1 %2, %3% done (%4 of %5 checked)")
+                                           .arg(what, paused ? "paused" : "in progress")
+                                           .arg(total > 0 ? done * 100.0 / total : 0.0, 0, 'f', 1)
+                                           .arg(humanSize(done), humanSize(total));
+                } else if (state == "FINISHED") {
+                    a["scanSummary"] = QStringLiteral("last %1 finished %2, %3 error(s)")
+                                           .arg(what, QDateTime::fromSecsSinceEpoch(number("end_time")).toString("yyyy-MM-dd HH:mm")).arg(number("errors"));
+                } else if (state == "CANCELED") {
+                    a["scanSummary"] = QStringLiteral("last %1 was stopped before it finished").arg(what);
+                }
+            }
             if (st.contains("error_count")) a["errors"] = jstr(st["error_count"]);
             const QString id = t.add("pool", name, a);
             const QJsonObject root = st["vdevs"].toObject()[name].toObject();

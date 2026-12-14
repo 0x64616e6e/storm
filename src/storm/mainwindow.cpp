@@ -574,7 +574,8 @@ void MainWindow::showNode()
         structure_->setCurrentIndex(4);
         tabs_->setTabText(1, "Capabilities");
         health_->setHtml("<i>Select a disk, pool or vdev to see its health.</i>");
-        opsLayout_->addWidget(new QLabel("Select an object in the tree to see what can be done with it."));
+        opsLayout_->addWidget(new QLabel("Select an object in the tree to see what can be done with it. These apply to the whole system:"));
+        showOperations("overview:");
         return;
     }
     title_->setText(QStringLiteral("%1 — %2").arg(kindLabel(*n), n->kind == "vdev" ? n->str("label") : n->name));
@@ -588,7 +589,7 @@ void MainWindow::showNode()
     showStructure(*n);
     showHealth(*n);
     showStack(*n);
-    showOperations(*n);
+    showOperations(n->id);
 }
 
 void MainWindow::showSummary(const Node &n)
@@ -819,9 +820,9 @@ void MainWindow::showStack(const Node &n)
     fitColumns(stack_);
 }
 
-void MainWindow::showOperations(const Node &n)
+void MainWindow::showOperations(const QString &nodeId)
 {
-    const QVector<Action> actions = actionsFor(b_->topology(), n.id);
+    const QVector<Action> actions = actionsFor(b_->topology(), nodeId);
     if (actions.isEmpty()) {
         opsLayout_->addWidget(new QLabel("No operations are available for this kind of object in this version of STORM."));
         return;

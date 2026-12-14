@@ -37,7 +37,7 @@ private:
     void showStructure(const storm::Node &n);
     void showHealth(const storm::Node &n);
     void showStack(const storm::Node &n);
-    void showOperations(const storm::Node &n);
+    void showOperations(const QString &nodeId);
     void showProperties(const QString &dataset, const QJsonArray &props);
     void showPlan(const storm::Plan &plan);
     void renderPlan();

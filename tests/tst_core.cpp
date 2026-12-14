@@ -1079,6 +1079,52 @@ private slots:
         QVERIFY(ops.contains("ufs.trimfree") && ops.contains("trim.device(advanced)"));
     }
 
+    void deviceAdministration()
+    {
+        const Topology t = buildTopology(inputs());
+        auto argv = [&](const Topology &topo, const QString &op, const QString &node) {
+            const Plan p = makePlan(topo, op, node, {}, ctx());
+            return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps[0].argv;
+        };
+        // Looking for new devices belongs to the system, not to one disk: it is offered on the overview.
+        const QVector<Action> global = actionsFor(t, "overview:");
+        QCOMPARE(global.size(), 1);
+        QCOMPARE(global[0].op, QString("cam.rescan"));
+        QCOMPARE(argv(t, global[0].op, global[0].target), QStringList({"camcontrol", "rescan", "all"}));
+
+        QCOMPARE(argv(t, "cam.reprobe", "disk:ada4"), QStringList({"camcontrol", "reprobe", "ada4"}));
+        QVERIFY(argv(t, "cam.reprobe", "partition:ada0p1")[0].contains("BLOCKED"));
+
+        // A SATA disk in standby wakes itself; a stopped SCSI/USB unit does not, so it must be idle.
+        Plan p = makePlan(t, "disk.standby", "disk:ada0", {}, ctx());
+        QVERIFY(p.executable());
+        QCOMPARE(p.steps[0].argv, QStringList({"camcontrol", "standby", "ada0"}));
+        QVERIFY(!p.warnings.filter("spin up again almost immediately").isEmpty());
+        QCOMPARE(argv(t, "disk.standby", "disk:da0"), QStringList({"camcontrol", "stop", "da0"}));
+        QCOMPARE(argv(t, "disk.start", "disk:da0"), QStringList({"camcontrol", "start", "da0"}));
+        QVERIFY(argv(t, "disk.start", "disk:ada0")[0].contains("wake up by themselves"));
+
+        QCOMPARE(argv(t, "disk.eject", "disk:da0"), QStringList({"camcontrol", "eject", "da0"}));
+        QVERIFY(argv(t, "disk.eject", "disk:ada4")[0].contains("Only USB disks and optical drives"));
+        RawInputs in = inputs();
+        in.mounts.push_back({"/dev/da0s1", "/mnt", "msdosfs", {"rw"}, 1, 1, 0});
+        const Topology mounted = buildTopology(in);
+        QVERIFY(argv(mounted, "disk.eject", "disk:da0")[0].contains("Unmount /mnt first"));
+        QVERIFY(argv(mounted, "disk.standby", "disk:da0")[0].contains("Unmount /mnt first"));
+
+        auto ops = [&](const Topology &topo, const QString &node) {
+            QStringList l;
+            for (const Action &a : actionsFor(topo, node))
+                if (a.op.startsWith("cam.") || a.op.startsWith("disk."))
+                    l << a.op + (a.enabled ? "" : "!");
+            return l;
+        };
+        QCOMPARE(ops(t, "disk:da0"), QStringList({"disk.eject", "cam.reprobe", "disk.standby", "disk.start"}));
+        QCOMPARE(ops(mounted, "disk:da0"), QStringList({"disk.eject!", "cam.reprobe", "disk.standby!", "disk.start"}));
+        QCOMPARE(ops(t, "disk:ada4"), QStringList({"cam.reprobe", "disk.standby"}));
+        QVERIFY(ops(t, "partition:ada0p1").isEmpty());
+    }
+
     void growTuneAndRelabel()
     {
         auto plan = [&](const QString &fs, const QString &op, const QJsonObject &params, bool mounted = false) {

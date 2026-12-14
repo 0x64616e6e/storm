@@ -86,6 +86,11 @@ using namespace planning;
 QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
 {
     QVector<Action> out;
+    // Actions that belong to the system rather than to one object are offered on the overview.
+    if (nodeId == "overview:") {
+        out.push_back({"cam.rescan", "meta:discovery", "Look for new storage devices", true, {}, {}});
+        return out;
+    }
     const Node *n = t.node(nodeId);
     if (!n)
         return out;
@@ -141,6 +146,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         formatActions(t, *n, out);
         maintenanceActions(t, *n, out);
         trimActions(t, *n, out);
+        deviceActions(t, *n, out);
         const QStringList entries = fstabOf(t, nodeId);
         const QString content = contentOf(t, nodeId);
         if (entries.isEmpty() && (!content.isEmpty() || !n->attrs.value("table").isObject())) {
@@ -211,6 +217,11 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "fs.check") planFsCheck(t, *n, params, p);
     else if (op == "fs.label") planFsLabel(t, *n, params, p);
     else if (op == "ufs.grow") planUfsGrow(t, *n, p);
+    else if (op == "cam.rescan") planCamRescan(p);
+    else if (op == "cam.reprobe") planCamReprobe(*n, p);
+    else if (op == "disk.standby") planDiskStandby(t, *n, p);
+    else if (op == "disk.start") planDiskStart(*n, p);
+    else if (op == "disk.eject") planDiskEject(t, *n, p);
     else if (op == "trim.device") planTrimDevice(t, *n, p);
     else if (op == "trim.free") planTrimFree(t, *n, params, p);
     else if (op == "ufs.trimfree") planUfsTrimFree(t, *n, p);

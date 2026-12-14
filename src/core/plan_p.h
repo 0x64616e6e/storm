@@ -93,6 +93,14 @@ void formatActions(const Topology &t, const Node &n, QVector<Action> &out);
 
 inline QString inUseReasonFor(const Topology &t, const Node &n) { return inUseReasons(t, n).value(0); }
 
+// plan_device.cpp
+void planCamRescan(Plan &p);
+void planCamReprobe(const Node &n, Plan &p);
+void planDiskStandby(const Topology &t, const Node &n, Plan &p);
+void planDiskStart(const Node &n, Plan &p);
+void planDiskEject(const Topology &t, const Node &n, Plan &p);
+void deviceActions(const Topology &t, const Node &n, QVector<Action> &out);
+
 // plan_trim.cpp
 void planTrimDevice(const Topology &t, const Node &n, Plan &p);
 void planTrimFree(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);

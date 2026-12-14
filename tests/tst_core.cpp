@@ -573,6 +573,118 @@ private slots:
             QVERIFY2(ops.contains(op), op);
     }
 
+    void formatPlans()
+    {
+        const RawInputs in = inputs();
+        const Topology t = buildTopology(in);
+        auto argvOf = [&](const QString &op, const QString &node, const QJsonObject &params) {
+            const Plan q = makePlan(t, op, node, params, ctx());
+            return q.steps.isEmpty() ? QStringList{"BLOCKED: " + q.blockers.join(' ')} : q.steps[0].argv;
+        };
+
+        // UFS: journaling by default, options map to newfs flags.
+        Plan p = makePlan(t, "format.ufs", "partition:da0s1", {{"label", "data"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("B123"));
+        QCOMPARE(p.steps.size(), 1);
+        QCOMPARE(p.steps[0].argv, QStringList({"newfs", "-j", "-L", "data", "/dev/da0s1"}));
+        QVERIFY(!p.steps[0].cancelSafe);
+        QVERIFY(!p.warnings.filter("Change it to freebsd-ufs").isEmpty());  // partition type is fat32
+        QVERIFY(p.preview.isEmpty() && !p.locks.contains("file:/etc/fstab"));
+        QCOMPARE(argvOf("format.ufs", "partition:da0s1", {{"journal", false}, {"trim", true}}), QStringList({"newfs", "-U", "-t", "/dev/da0s1"}));
+        QCOMPARE(argvOf("format.ufs", "partition:da0s1", {{"journal", false}, {"softupdates", false}}), QStringList({"newfs", "/dev/da0s1"}));
+        QCOMPARE(argvOf("format.ufs", "disk:ada4", {}), QStringList({"newfs", "-j", "/dev/ada4"}));  // a whole blank disk
+
+        // Format, mount now, and mount at boot: fstab is edited last and uses the new label.
+        p = makePlan(t, "format.ufs", "partition:da0s1", {{"label", "data"}, {"mountpoint", "/media/stick"}, {"fstab", true}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps.size(), 3);
+        QCOMPARE(p.steps[1].argv, QStringList({"mount", "-t", "ufs", "/dev/da0s1", "/media/stick"}));
+        QCOMPARE(p.steps[2].edit["line"].toString(), QString("/dev/ufs/data\t/media/stick\tufs\trw\t2\t2"));
+        QVERIFY(p.preview.contains("+ /dev/ufs/data"));
+        QVERIFY(p.locks.contains("file:/etc/fstab"));
+        // The old msdosfs/STICK label disappears with the old filesystem, so it is never used.
+        p = makePlan(t, "format.ufs", "partition:da0s1", {{"mountpoint", "/media/stick"}, {"fstab", true}}, ctx());
+        QVERIFY(p.steps[2].edit["line"].toString().startsWith("/dev/da0s1\t"));
+        QVERIFY(!p.warnings.filter("raw device name").isEmpty());
+        p = makePlan(t, "format.ufs", "partition:da0s1", {{"mountpoint", "/media/stick"}}, ctx());
+        QCOMPARE(p.steps.size(), 2);
+
+        QVERIFY(argvOf("format.ufs", "partition:da0s1", {{"fstab", true}})[0].contains("Give a mount point"));
+        QVERIFY(argvOf("format.ufs", "partition:da0s1", {{"mountpoint", "/nonexistent"}})[0].contains("not an existing directory"));
+        QVERIFY(argvOf("format.ufs", "partition:da0s1", {{"mountpoint", "/tank"}})[0].contains("already mounted"));
+        QVERIFY(argvOf("format.ufs", "partition:da0s1", {{"mountpoint", "/data"}, {"fstab", true}})[0].contains("BLOCKED"));
+        QVERIFY(argvOf("format.ufs", "partition:da0s1", {{"label", "a b"}})[0].contains("UFS labels"));
+        QVERIFY(argvOf("format.ufs", "partition:da0s1", {{"label", "x -O 1"}})[0].contains("UFS labels"));
+
+        // FAT.
+        QCOMPARE(argvOf("format.msdosfs", "partition:ada1p1", {{"label", "EFISYS"}, {"fattype", "32"}}),
+                 QStringList({"newfs_msdos", "-F", "32", "-L", "EFISYS", "/dev/ada1p1"}));
+        QCOMPARE(argvOf("format.msdosfs", "partition:ada1p1", {}), QStringList({"newfs_msdos", "/dev/ada1p1"}));
+        QVERIFY(argvOf("format.msdosfs", "partition:ada1p1", {{"label", "efisys"}})[0].contains("FAT labels"));
+        QVERIFY(argvOf("format.msdosfs", "partition:ada1p1", {{"fattype", "64"}})[0].contains("Choose FAT12"));
+        // A label another filesystem already has would make /dev/msdosfs/<label> ambiguous; reusing its own is fine.
+        QVERIFY(argvOf("format.msdosfs", "partition:ada1p1", {{"label", "STICK"}})[0].contains("already used by another filesystem"));
+        QCOMPARE(argvOf("format.msdosfs", "partition:da0s1", {{"label", "STICK"}}), QStringList({"newfs_msdos", "-L", "STICK", "/dev/da0s1"}));
+
+        // Never while in use, never on a device that holds a partition table.
+        QVERIFY(argvOf("format.ufs", "partition:ada0p1", {})[0].contains("Unmount /boot/efi"));
+        QVERIFY(argvOf("format.ufs", "partition:ada0p3", {})[0].contains("ZFS pool 'tank'"));
+        QVERIFY(argvOf("format.ufs", "disk:ada0", {})[0].contains("holds a partition table"));
+        QVERIFY(argvOf("format.ufs", "label:gpt/efi-ada0", {})[0].contains("BLOCKED"));
+
+        auto ops = [](const Topology &topo, const QString &node) {
+            QStringList l;
+            for (const Action &a : actionsFor(topo, node))
+                l << a.op + (a.enabled ? "" : "!");
+            return l;
+        };
+        QVERIFY(ops(t, "partition:ada1p2").contains("format.ufs") && ops(t, "partition:ada1p2").contains("format.msdosfs"));
+        QVERIFY(ops(t, "disk:ada4").contains("format.ufs"));
+        QVERIFY(ops(t, "partition:ada0p1").contains("format.ufs!"));
+        QVERIFY(ops(t, "disk:ada0").filter("format.").isEmpty());
+
+        // A missing tool disables the action and says how to get it.
+        RawInputs bare = in;
+        bare.capabilities = {QJsonObject{{"id", "fs.msdosfs"}, {"available", false}, {"detail", "Missing: newfs_msdos."}, {"hint", "pkg install example"}},
+                             QJsonObject{{"id", "fs.ufs"}, {"available", true}}};
+        const Topology bt = buildTopology(bare);
+        QVERIFY(ops(bt, "partition:ada1p2").contains("format.msdosfs!") && ops(bt, "partition:ada1p2").contains("format.ufs"));
+        const Plan missing = makePlan(bt, "format.msdosfs", "partition:ada1p2", {}, ctx());
+        QVERIFY(!missing.executable());
+        QVERIFY2(missing.blockers.join(' ').contains("Missing: newfs_msdos. pkg install example"), qPrintable(missing.blockers.join(' ')));
+    }
+
+    void swapOnAndOff()
+    {
+        const Topology t = buildTopology(inputs());
+        Plan p = makePlan(t, "swap.on", "partition:ada1p2", {}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Destructive);  // whatever is there gets overwritten
+        QCOMPARE(p.confirmToken, QString("ada1"));
+        QCOMPARE(p.steps.size(), 2);
+        QCOMPARE(p.steps[0].argv, QStringList({"swapon", "/dev/ada1p2"}));
+        QCOMPARE(p.steps[1].edit["line"].toString(), QString("/dev/ada1p2\tnone\tswap\tsw\t0\t0"));
+        QCOMPARE(makePlan(t, "swap.on", "partition:ada1p2", {{"fstab", false}}, ctx()).steps.size(), 1);
+        QVERIFY(!makePlan(t, "swap.on", "partition:ada1p1", {}, ctx()).warnings.filter("freebsd-swap").isEmpty());
+        QVERIFY(makePlan(t, "swap.on", "partition:ada0p2", {}, ctx()).blockers.join(' ').contains("already in use as swap"));
+        QVERIFY(makePlan(t, "swap.on", "partition:ada0p3", {}, ctx()).blockers.join(' ').contains("ZFS pool"));
+
+        p = makePlan(t, "swap.off", "partition:ada0p2", {}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.danger, Danger::Caution);
+        QCOMPARE(p.steps[0].argv, QStringList({"swapoff", "/dev/ada0p2"}));
+        QVERIFY(!p.warnings.filter("only swap device").isEmpty());
+        QVERIFY(!makePlan(t, "swap.off", "partition:ada1p2", {}, ctx()).executable());
+
+        QStringList on, off;
+        for (const Action &a : actionsFor(t, "partition:ada0p2")) on << a.op;
+        for (const Action &a : actionsFor(t, "partition:ada1p2")) off << a.op;
+        QVERIFY(on.contains("swap.off") && !on.contains("swap.on"));
+        QVERIFY(off.contains("swap.on") && !off.contains("swap.off"));
+    }
+
     void partitionTableBackupAndRestore()
     {
         const RawInputs in = inputs();

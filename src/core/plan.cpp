@@ -186,6 +186,7 @@ static QStringList backupsFor(const Topology &t, const Node &n);
 static QStringList inUseReasons(const Topology &t, const Node &n);
 static QString inUseReasonFor(const Topology &t, const Node &n) { return inUseReasons(t, n).value(0); }
 static void partitionActions(const Topology &t, const Node &n, QVector<Action> &out);
+static void formatActions(const Topology &t, const Node &n, QVector<Action> &out);
 
 QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
 {
@@ -233,6 +234,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
                            {{"backup", "Saved table (newest first)", "choice", saved.first(), saved}}});
         }
         partitionActions(t, *n, out);
+        formatActions(t, *n, out);
         const QStringList entries = fstabOf(t, nodeId);
         const QString content = contentOf(t, nodeId);
         if (entries.isEmpty() && (!content.isEmpty() || !n->attrs.value("table").isObject())) {
@@ -1140,6 +1142,286 @@ static void planFstabRemove(const Node &n, Plan &p)
     p.steps.push_back({"Remove the entry from /etc/fstab", {}, true, {}, QJsonObject{{"action", "remove"}, {"line", n.str("raw")}}});
 }
 
+// ---- Formatting and swap ---------------------------------------------------
+
+// One entry per filesystem STORM can create. Adding a filesystem means adding
+// a row here, its argument builder below, and its capability.
+struct Format {
+    const char *op, *fs, *title, *capability;
+};
+static const Format kFormats[] = {
+    {"format.ufs", "ufs", "UFS", "fs.ufs"},
+    {"format.msdosfs", "msdosfs", "FAT", "fs.msdosfs"},
+};
+
+// Empty when the capability is present; otherwise what is missing and how to get it.
+static QString missingCapability(const Topology &t, const QString &id)
+{
+    const Node *m = t.node("meta:missing");
+    return m ? m->str(id) : QString();
+}
+
+static QString formatObstacle(const Topology &t, const Node &n, const QString &capability)
+{
+    if (hasTable(n))
+        return QStringLiteral("%1 holds a partition table. Format one of its partitions, or destroy the table first.").arg(n.name);
+    const QString missing = missingCapability(t, capability);
+    if (!missing.isEmpty())
+        return "Not available on this system. " + missing;
+    return inUseReasons(t, n).value(0);
+}
+
+// How fstab should name the device once it has been reformatted: an existing
+// GPT label survives formatting; an old filesystem label does not.
+static QString deviceAfterFormat(const Topology &t, const Node &n, const QString &newLabelPath, QString *how)
+{
+    for (const QString &a : t.above(n.id))
+        if (t.node(a)->kind == "label" && t.node(a)->name.startsWith("gpt/")) {
+            *how = "GPT partition label";
+            return "/dev/" + t.node(a)->name;
+        }
+    if (!newLabelPath.isEmpty()) {
+        *how = "the new filesystem label";
+        return newLabelPath;
+    }
+    how->clear();
+    return "/dev/" + n.name;
+}
+
+// Adds the "at every boot" part of a plan: one fstab line, written last.
+static void appendFstabStep(const Node &n, const FstabEntry &e, const QString &how, Plan &p)
+{
+    const QString line = Fstab::format(e);
+    p.locks << "file:/etc/fstab";
+    p.facts.push_back({"Named in fstab as", how.isEmpty() ? e.device + " (raw device name)" : QStringLiteral("%1 (%2)").arg(e.device, how)});
+    if (how.isEmpty())
+        p.warnings << QStringLiteral("%1 has no label, so /etc/fstab will use its raw device name, which can change when disks "
+                                     "are added, removed or reordered. Give it a label to avoid that.").arg(n.name);
+    p.preview = "/etc/fstab\n+ " + line;
+    p.changes << "Add one line to /etc/fstab, as the last step; a copy of the current file is saved first";
+    p.steps.push_back({"Add the entry to /etc/fstab", {}, true, {}, QJsonObject{{"action", "add"}, {"line", line}}});
+}
+
+static void planFormat(const Topology &t, const Node &n, const Format &f, const QJsonObject &params, const PlanContext &ctx, Plan &p)
+{
+    const QString fs = f.fs, label = params.value("label").toString();
+    const QString mp = params.value("mountpoint").toString().trimmed();
+    const bool atBoot = params.value("fstab").toBool();
+    p.title = QStringLiteral("Format %1 as %2%3").arg(n.name, f.title, mp.isEmpty() ? QString() : " and mount it at " + mp);
+    if (!isProvider(n) || n.kind == "label") {
+        p.blockers << "Choose the disk or partition itself, not a label or another kind of object.";
+        return;
+    }
+    if (hasTable(n)) {
+        p.blockers << formatObstacle(t, n, f.capability);
+        return;
+    }
+    guardDestructive(t, n, p);
+    const QString missing = missingCapability(t, f.capability);
+    if (!missing.isEmpty())
+        p.blockers << "Not available on this system. " + missing;
+
+    QStringList argv, summary;
+    QString labelPath;
+    if (fs == "ufs") {
+        static const QRegularExpression ok(QStringLiteral("^[A-Za-z0-9_-]{1,32}$"));
+        if (!label.isEmpty() && !ok.match(label).hasMatch())
+            p.blockers << "UFS labels may contain letters, digits, _ and - and be at most 32 characters.";
+        argv << "newfs";
+        if (params.value("journal").toBool(true)) {
+            argv << "-j";  // implies soft updates
+            summary << "soft updates with journaling";
+        } else if (params.value("softupdates").toBool(true)) {
+            argv << "-U";
+            summary << "soft updates";
+        }
+        if (params.value("trim").toBool()) {
+            argv << "-t";
+            summary << "TRIM enabled";
+        }
+        if (!label.isEmpty()) {
+            argv << "-L" << label;
+            labelPath = "/dev/ufs/" + label;
+        }
+        if (n.kind == "partition" && n.str("type") != "freebsd-ufs" && n.str("type") != "freebsd")
+            p.warnings << QStringLiteral("The partition type of %1 is %2. Change it to freebsd-ufs afterwards so other tools recognise it.").arg(n.name, n.str("type"));
+    } else {
+        static const QRegularExpression ok(QStringLiteral("^[A-Z0-9_-]{1,11}$"));
+        if (!label.isEmpty() && !ok.match(label).hasMatch())
+            p.blockers << "FAT labels may contain capital letters, digits, _ and - and be at most 11 characters.";
+        const QString width = params.value("fattype").toString(QStringLiteral("auto"));
+        if (width != "auto" && width != "12" && width != "16" && width != "32")
+            p.blockers << "Choose FAT12, FAT16, FAT32 or automatic.";
+        argv << "newfs_msdos";
+        if (width != "auto") {
+            argv << "-F" << width;
+            summary << "FAT" + width;
+        }
+        if (!label.isEmpty()) {
+            argv << "-L" << label;
+            labelPath = "/dev/msdosfs/" + label;
+        }
+        if (n.kind == "partition" && n.str("type").startsWith("freebsd"))
+            p.warnings << QStringLiteral("The partition type of %1 is %2, which does not say FAT. Change it afterwards (efi for an EFI "
+                                         "system partition, ms-basic-data otherwise).").arg(n.name, n.str("type"));
+    }
+    argv << "/dev/" + n.name;
+    if (!label.isEmpty() && t.contains("label:" + labelPath.mid(5)) && !t.above(n.id).contains("label:" + labelPath.mid(5)))
+        p.blockers << QStringLiteral("The label '%1' is already used by another filesystem; %2 would be ambiguous.").arg(label, labelPath);
+
+    static const QRegularExpression okPath(QStringLiteral("^/[^\\x00-\\x1f#]*$"));
+    if (atBoot && mp.isEmpty())
+        p.blockers << "Give a mount point to mount the filesystem at every boot.";
+    if (!mp.isEmpty()) {
+        if (!okPath.match(mp).hasMatch() || mp.contains("/../") || mp.endsWith("/.."))
+            p.blockers << "The mount point must be an absolute path.";
+        else if (t.contains("mount:" + mp))
+            p.blockers << QStringLiteral("Something is already mounted at %1.").arg(mp);
+        else if (ctx.dirExists && !ctx.dirExists(mp))
+            p.blockers << QStringLiteral("%1 is not an existing directory. STORM does not create mount points.").arg(mp);
+    }
+    if (atBoot) {
+        if (t.contains("fstab:" + mp))
+            p.blockers << QStringLiteral("/etc/fstab already has an entry for %1.").arg(mp);
+        const QStringList have = fstabOf(t, n.id);
+        if (!have.isEmpty())
+            p.blockers << QStringLiteral("%1 is already listed in /etc/fstab (%2); remove that entry first.").arg(n.name, names(t, have).join(", "));
+    }
+    if (!p.blockers.isEmpty())
+        return;
+
+    p.changes << QStringLiteral("Create a new %1 filesystem on %2, replacing everything on it%3")
+                     .arg(f.title, n.name, summary.isEmpty() ? QString() : " (" + summary.join(", ") + ")");
+    if (!label.isEmpty())
+        p.changes << QStringLiteral("Label it \"%1\", which makes it available as %2").arg(label, labelPath);
+    p.steps.push_back({"Create the filesystem", argv, false});
+    if (!mp.isEmpty()) {
+        p.changes << QStringLiteral("Mount it at %1").arg(mp);
+        p.steps.push_back({"Mount the new filesystem", {"mount", "-t", fs, "/dev/" + n.name, mp}, true});
+    }
+    if (atBoot) {
+        QString how;
+        FstabEntry e;
+        e.device = deviceAfterFormat(t, n, labelPath, &how);
+        e.mountpoint = mp;
+        e.fstype = fs;
+        e.dump = e.pass = 2;
+        appendFstabStep(n, e, how, p);
+    } else {
+        p.changes << "/etc/fstab is not changed";
+    }
+}
+
+static QStringList activeSwap(const Topology &t, const Node &n)
+{
+    QStringList out;
+    QStringList all = t.allAbove(n.id);
+    for (const QString &id : all)
+        if (t.node(id)->kind == "swap")
+            out << id;
+    return out;
+}
+
+static QString swapOnObstacle(const Topology &t, const Node &n)
+{
+    if (hasTable(n))
+        return QStringLiteral("%1 holds a partition table. Use one of its partitions.").arg(n.name);
+    if (!activeSwap(t, n).isEmpty())
+        return QStringLiteral("%1 is already in use as swap.").arg(n.name);
+    return inUseReasons(t, n).value(0);
+}
+
+static void planSwapOn(const Topology &t, const Node &n, const QJsonObject &params, Plan &p)
+{
+    p.title = QStringLiteral("Use %1 as swap").arg(n.name);
+    if (!isProvider(n) || n.kind == "label") {
+        p.blockers << "Choose the disk or partition itself.";
+        return;
+    }
+    if (hasTable(n) || !activeSwap(t, n).isEmpty()) {
+        p.blockers << swapOnObstacle(t, n);
+        return;
+    }
+    guardDestructive(t, n, p);
+    if (n.kind == "partition" && n.str("type") != "freebsd-swap")
+        p.warnings << QStringLiteral("The partition type of %1 is %2. Change it to freebsd-swap so other tools recognise it.").arg(n.name, n.str("type"));
+    const QStringList have = fstabOf(t, n.id);
+    const bool listedAsSwap = !have.isEmpty() && t.node(have.first())->str("fstype") == "swap";
+    const bool atBoot = params.value("fstab").toBool(true) && !listedAsSwap;
+    if (atBoot && !have.isEmpty())
+        p.blockers << QStringLiteral("%1 is already listed in /etc/fstab (%2); remove that entry first.").arg(n.name, names(t, have).join(", "));
+    if (!p.blockers.isEmpty())
+        return;
+    p.changes << QStringLiteral("Start swapping to %1. Whatever is stored on it now is overwritten as the system uses it").arg(n.name);
+    p.steps.push_back({"Turn swap on", {"swapon", "/dev/" + n.name}, true});
+    if (atBoot) {
+        QString how;
+        FstabEntry e;
+        e.device = deviceAfterFormat(t, n, {}, &how);
+        e.mountpoint = "none";
+        e.fstype = "swap";
+        e.options = "sw";
+        appendFstabStep(n, e, how, p);
+    } else {
+        p.changes << (listedAsSwap ? "/etc/fstab already lists it as swap and is not changed" : "/etc/fstab is not changed: this lasts until the next restart");
+    }
+}
+
+static void planSwapOff(const Topology &t, const Node &n, Plan &p)
+{
+    p.title = QStringLiteral("Stop using %1 as swap").arg(n.name);
+    p.danger = Danger::Caution;
+    const QStringList active = n.kind == "swap" ? QStringList{n.id} : activeSwap(t, n);
+    if (active.isEmpty()) {
+        p.blockers << QStringLiteral("%1 is not in use as swap.").arg(n.name);
+        return;
+    }
+    describeBacking(t, n.id, p);
+    p.warnings << "Everything swapped out to this device has to fit back into memory. If it does not, the command fails and swap stays on.";
+    if (t.ofKind("swap").size() == 1)
+        p.warnings << "This is the only swap device. Without swap the system cannot save a crash dump and may kill processes when memory runs out.";
+    p.changes << QStringLiteral("Stop swapping to %1").arg(t.node(active.first())->name);
+    p.changes << "/etc/fstab is not changed: if the device is listed there, swap comes back at the next restart";
+    for (const QString &s : active)
+        p.steps.push_back({"Turn swap off", {"swapoff", "/dev/" + t.node(s)->name}, true});
+}
+
+static void formatActions(const Topology &t, const Node &n, QVector<Action> &out)
+{
+    if (!isProvider(n) || n.kind == "label")
+        return;
+    const QStringList swapping = activeSwap(t, n);
+    if (!swapping.isEmpty())
+        out.push_back({"swap.off", n.id, "Turn swap off", true, {}, {}});
+    if (hasTable(n))
+        return;  // format the partitions, not the device holding them
+    bool solidState = false;
+    for (const QString &d : rootDisks(t, n.id))
+        solidState = solidState || t.node(d)->str("rotationrate") == "0";
+    const ParamSpec mountpoint{"mountpoint", "Mount it now at (optional, existing directory)", "string", ""};
+    const ParamSpec atBoot{"fstab", "Also mount it there at every boot (adds to /etc/fstab)", "bool", false};
+    for (const Format &f : kFormats) {
+        const QString why = formatObstacle(t, n, f.capability);
+        QVector<ParamSpec> params;
+        if (QString(f.fs) == "ufs")
+            params = {{"label", "Label (optional)", "string", ""},
+                      {"journal", "Soft updates journaling (recommended)", "bool", true},
+                      {"softupdates", "Soft updates", "bool", true},
+                      {"trim", "Enable TRIM (for SSDs)", "bool", solidState}};
+        else
+            params = {{"label", "Label (optional, capitals and digits, up to 11)", "string", ""},
+                      {"fattype", "FAT size", "choice", n.str("type") == "efi" && n.num("size") >= (qint64(64) << 20) ? "32" : "auto",
+                       {"auto", "12", "16", "32"}}};
+        params << mountpoint << atBoot;
+        out.push_back({f.op, n.id, QStringLiteral("Format as %1").arg(f.title), why.isEmpty(), why, params});
+    }
+    if (swapping.isEmpty()) {
+        const QString why = swapOnObstacle(t, n);
+        out.push_back({"swap.on", n.id, "Use as swap", why.isEmpty(), why,
+                       {{"fstab", "Also use it as swap at every boot (adds to /etc/fstab)", "bool", true}}});
+    }
+}
+
 static void planScrub(const Node &n, Plan &p)
 {
     p.title = QStringLiteral("Scrub pool %1").arg(n.name);
@@ -1185,6 +1467,10 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "gpart.delete") planDeletePartition(t, *n, p);
     else if (op == "gpart.resize") planResizePartition(t, *n, params, p);
     else if (op == "gpart.modify") planModifyPartition(t, *n, params, p);
+    else if (op == "format.ufs") planFormat(t, *n, kFormats[0], params, ctx, p);
+    else if (op == "format.msdosfs") planFormat(t, *n, kFormats[1], params, ctx, p);
+    else if (op == "swap.on") planSwapOn(t, *n, params, p);
+    else if (op == "swap.off") planSwapOff(t, *n, p);
     else if (op == "fstab.add") planFstabAdd(t, *n, params, ctx, p);
     else if (op == "fstab.remove") planFstabRemove(*n, p);
     else {

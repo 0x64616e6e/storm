@@ -148,6 +148,9 @@ void poolActions(const Topology &t, const QString &nodeId, QVector<Action> &out)
 void planBootcode(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
 void planPartitionAttribute(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
 void bootActions(const Topology &t, const Node &n, QVector<Action> &out);
+void planEfiLoader(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
+QString poolBootcodeObstacle(const Topology &t, const Node &pool);
+void planPoolBootcode(const Topology &t, const Node &pool, Plan &p);
 
 // plan_device.cpp
 void planCamRescan(Plan &p);
@@ -162,6 +165,8 @@ void planTrimDevice(const Topology &t, const Node &n, Plan &p);
 void planTrimFree(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
 void planUfsTrimFree(const Topology &t, const Node &n, Plan &p);
 void trimActions(const Topology &t, const Node &n, QVector<Action> &out);
+
+void planFstabChange(const Topology &t, const Node &n, const QJsonObject &params, const PlanContext &ctx, Plan &p);
 
 // plan_fsmaint.cpp
 void planFsLabel(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);

@@ -2,6 +2,7 @@
 
 #include "core/plan.h"
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QProcess>
 #include <functional>
@@ -78,6 +79,7 @@ signals:
     void jobFinished(const QString &id);
 
 private:
+    QElapsedTimer progressClock_;
     Job *find(const QString &id);
     void pump();
     void begin(const QString &id);

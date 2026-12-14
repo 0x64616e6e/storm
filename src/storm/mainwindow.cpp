@@ -5,6 +5,7 @@
 #include "core/layout.h"
 #include "partitionmap.h"
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
@@ -17,6 +18,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSortFilterProxyModel>
 #include <QSplitter>
@@ -24,8 +26,10 @@
 #include <QStandardItemModel>
 #include <QStatusBar>
 #include <QStyle>
+#include <QSystemTrayIcon>
 #include <QTabWidget>
 #include <QTextBrowser>
+#include <QTimer>
 #include <QToolBar>
 #include <QTreeView>
 #include <QTreeWidget>
@@ -33,9 +37,10 @@
 
 using namespace storm;
 
+static void showRunning(QTreeWidgetItem *row);
 namespace {
 
-enum { IdRole = Qt::UserRole, SearchRole = Qt::UserRole + 1 };
+enum { IdRole = Qt::UserRole, SearchRole = Qt::UserRole + 1, LabelRole = Qt::UserRole + 2, StartedRole = Qt::UserRole + 3 };
 const char *kRed = "#d9534f", *kAmber = "#d98a0b", *kGreen = "#3fa37c";
 
 QString esc(const QString &s) { return s.toHtmlEscaped(); }
@@ -93,7 +98,7 @@ QString kindLabel(const Node &n)
     static const QHash<QString, QString> map{
         {"disk", "Disk"}, {"partition", "Partition"}, {"label", "GEOM label"}, {"geom", "GEOM provider"},
         {"pool", "ZFS pool"}, {"vdev", "ZFS vdev"}, {"dataset", "ZFS dataset"}, {"snapshot", "ZFS snapshot"},
-        {"mount", "Mounted filesystem"}, {"swap", "Active swap"}, {"fstab", "/etc/fstab entry"}, {"backup", "Saved partition table"},
+        {"mount", "Mounted filesystem"}, {"swap", "Active swap"}, {"fstab", "/etc/fstab entry"}, {"backup", "Saved partition table"}, {"elibackup", "Saved GELI metadata"},
         {"importable", "ZFS pool available for import"}};
     return map.value(n.kind, n.kind);
 }
@@ -225,7 +230,7 @@ MainWindow::MainWindow(Backend *backend, QWidget *parent) : QMainWindow(parent),
         propFilter_ = new QLineEdit;
         propFilter_->setPlaceholderText("Filter properties");
         propFilter_->setClearButtonEnabled(true);
-        props_ = makeTable({"Property", "Effective value", "Source"});
+        props_ = makeTable({"Property", "Effective value", "Source", "Default"});
         l->addWidget(propFilter_);
         l->addWidget(props_);
         // Editing goes through a plan like everything else: pick a property, give a value, review.
@@ -278,7 +283,9 @@ MainWindow::MainWindow(Backend *backend, QWidget *parent) : QMainWindow(parent),
         });
         auto *sp = new QWidget;
         auto *sl = new QVBoxLayout(sp);
-        snaps_ = makeTable({"Snapshot", "Created", "Used (unique)", "Referenced", "Holds", "Clones"});
+        snaps_ = makeTable({"Snapshot", "Created", "Used (unique)", "Written", "Referenced", "Holds", "Clones"});
+        snaps_->headerItem()->setToolTip(2, "Space only this snapshot holds: what destroying it alone would free");
+        snaps_->headerItem()->setToolTip(3, "Data written between the previous snapshot and this one");
         sl->addWidget(snaps_);
         sl->addWidget(new QLabel("Double-click a snapshot to open it: roll back, clone, hold or destroy it from its Operations tab."));
         // Snapshots are not in the tree (there can be thousands); this list is how one is opened.
@@ -438,6 +445,14 @@ MainWindow::MainWindow(Backend *backend, QWidget *parent) : QMainWindow(parent),
         showNode();
     });
     connect(b_, &Backend::jobsChanged, this, &MainWindow::showJobs);
+    // Keep the elapsed time of running jobs ticking between updates from the service.
+    auto *tick = new QTimer(this);
+    connect(tick, &QTimer::timeout, this, [this] {
+        for (int i = 0; i < jobs_->topLevelItemCount(); ++i)
+            if (jobs_->topLevelItem(i)->data(1, IdRole).toString() == "running")
+                showRunning(jobs_->topLevelItem(i));
+    });
+    tick->start(1000);
     connect(b_, &Backend::statusChanged, this, [this] {
         status_->setText(b_->description());
         renderPlan();
@@ -796,7 +811,8 @@ void MainWindow::showStructure(const Node &n)
                 clones << t.node(c)->name;
             addRow(snaps_, {sn->name.section('@', 1),
                             sn->num("creation") > 0 ? QDateTime::fromSecsSinceEpoch(sn->num("creation")).toString("yyyy-MM-dd HH:mm") : QString(),
-                            humanSize(sn->num("used")), humanSize(sn->num("refer")),
+                            humanSize(sn->num("used")), sn->attrs.contains("written") ? humanSize(sn->num("written")) : QString(),
+                            humanSize(sn->num("refer")),
                             sn->attrs.contains("holds") ? QString::number(sn->num("holds")) : QString(), clones.join(", ")}, s);
         }
         fitColumns(snaps_);
@@ -831,7 +847,9 @@ void MainWindow::showProperties(const QString &dataset, const QJsonArray &props)
         if (source == "-") source = "read-only / not inheritable";
         else if (source == "default") source = "default (never set)";
         else if (source == "local") source = "set on this dataset";
-        auto *row = addRow(props_, {p["property"].toString(), formatProperty(p["property"].toString(), p["value"].toString()), source});
+        const QString name = p["property"].toString(), def = datasetPropertyInfo(name).defaultValue;
+        auto *row = addRow(props_, {name, formatProperty(name, p["value"].toString()), source,
+                                    def.isEmpty() ? QString() : formatProperty(name, def)});
         row->setData(1, IdRole, p["value"].toString());  // the raw value, for the editor
         if (p["source"].toString() == "local") {
             QFont f = row->font(1);
@@ -1149,12 +1167,42 @@ static QString localTime(const QJsonValue &v)
 }
 
 // One job with its steps and their output, as shown in both the Jobs and History tabs.
+// "1 min 20 s" since the given time.
+static QString elapsedSince(const QDateTime &start)
+{
+    const qint64 s = qMax<qint64>(0, start.secsTo(QDateTime::currentDateTimeUtc()));
+    return s >= 3600 ? QStringLiteral("%1 h %2 min").arg(s / 3600).arg(s % 3600 / 60)
+         : s >= 60 ? QStringLiteral("%1 min %2 s").arg(s / 60).arg(s % 60) : QStringLiteral("%1 s").arg(s);
+}
+
+// The state cell of a running job: which step it is on, and for how long it has been going.
+static void showRunning(QTreeWidgetItem *row)
+{
+    const QDateTime started = QDateTime::fromString(row->data(1, StartedRole).toString(), Qt::ISODateWithMs);
+    row->setText(1, row->data(1, LabelRole).toString() + (started.isValid() ? ", " + elapsedSince(started) : QString()));
+}
+
 static QTreeWidgetItem *addJobRow(QTreeWidget *table, const QJsonObject &j)
 {
     const QString state = j["state"].toString();
     auto *row = addRow(table, {j["title"].toString(), state, j["user"].toString(), localTime(j["started"]),
                                localTime(j["finished"]), j["error"].toString()}, j["id"].toString());
     row->setData(1, IdRole, state);
+    const QJsonArray steps = j["steps"].toArray();
+    int running = -1;
+    for (int i = 0; i < steps.size() && running < 0; ++i)
+        if (!steps[i]["started"].toString().isEmpty() && steps[i]["finished"].toString().isEmpty())
+            running = i;
+    if (state == "running") {
+        row->setData(1, LabelRole, running < 0 ? state : QStringLiteral("running, step %1 of %2").arg(running + 1).arg(steps.size()));
+        row->setData(1, StartedRole, j["started"].toString());
+        showRunning(row);
+        if (running >= 0) {  // what the step has said last, e.g. a formatter's progress line
+            const QJsonObject s = steps[running].toObject();
+            const QStringList said = (s["stdout"].toString() + '\n' + s["stderr"].toString()).split(QRegularExpression("[\r\n]+"), Qt::SkipEmptyParts);
+            row->setText(5, said.isEmpty() ? s["description"].toString() : said.last().simplified().left(160));
+        }
+    }
     row->setForeground(1, QColor(state == "succeeded" ? kGreen : state == "failed" || state == "refused" ? kRed : kAmber));
     for (const QJsonValue &sv : j["steps"].toArray()) {
         const QJsonObject s = sv.toObject();
@@ -1164,7 +1212,7 @@ static QTreeWidgetItem *addJobRow(QTreeWidget *table, const QJsonObject &j)
         const QString detail = !s["error"].toString().isEmpty() ? s["error"].toString()
                              : s["savedTo"].toString().isEmpty() ? QString() : "saved to " + s["savedTo"].toString();
         auto *step = new QTreeWidgetItem(row, {argv.isEmpty() ? s["description"].toString() : quoteArgv(argv),
-                                               s["ran"].toBool() ? QStringLiteral("exit %1").arg(s["exitCode"].toInt()) : "not run",
+                                               s["ran"].toBool() ? QStringLiteral("exit %1").arg(s["exitCode"].toInt()) : !s["started"].toString().isEmpty() && s["finished"].toString().isEmpty() ? "running…" : "not run",
                                                "", localTime(s["started"]), localTime(s["finished"]), detail});
         for (const char *stream : {"stdout", "stderr"})
             for (const QString &l : s[stream].toString().split('\n', Qt::SkipEmptyParts))
@@ -1184,11 +1232,52 @@ void MainWindow::showJobs()
         if (!selected.isEmpty() && row->data(0, IdRole).toString() == selected)
             jobs_->setCurrentItem(row);
     }
+    // Tell the user when something they were waiting for has ended: a job that took a while,
+    // or any job that ended while they were looking elsewhere.
+    QHash<QString, QString> states;
+    for (const QJsonValue &v : jobs) {
+        const QJsonObject j = v.toObject();
+        const QString id = j["id"].toString(), state = j["state"].toString(), was = jobStates_.value(id);
+        states.insert(id, state);
+        const bool wasActive = was == "queued" || was == "validating" || was == "running";
+        const bool ended = state == "succeeded" || state == "failed" || state == "cancelled" || state == "refused";
+        if (!wasActive || !ended)
+            continue;
+        const qint64 took = QDateTime::fromString(j["started"].toString(), Qt::ISODateWithMs)
+                                .secsTo(QDateTime::fromString(j["finished"].toString(), Qt::ISODateWithMs));
+        if (took >= 20 || !isActiveWindow())
+            notify(QStringLiteral("%1: %2").arg(state == "succeeded" ? "Finished" : state == "failed" ? "Failed" : state == "cancelled" ? "Cancelled" : "Refused", j["title"].toString()),
+                   j["error"].toString(), state == "succeeded");
+    }
+    jobStates_ = states;
     fitColumns(jobs_);
     bottom_->setTabText(1, jobs.isEmpty() ? QStringLiteral("Jobs") : QStringLiteral("Jobs (%1)").arg(jobs.size()));
     updateCancelButton();
     if (bottom_->currentIndex() == 3)
         b_->requestHistory();  // a job changing state is the moment the history changes
+}
+
+// A desktop notification where the desktop has a notification area; otherwise the window asks
+// for attention in the task bar. Either way the status bar says it too.
+void MainWindow::notify(const QString &title, const QString &text, bool good)
+{
+    statusBar()->showMessage(text.isEmpty() ? title : title + " — " + text, 15000);
+    if (QSystemTrayIcon::isSystemTrayAvailable() && QSystemTrayIcon::supportsMessages()) {
+        if (!tray_) {
+            tray_ = new QSystemTrayIcon(style()->standardIcon(QStyle::SP_DriveHDIcon), this);
+            tray_->setToolTip("STORM");
+            connect(tray_, &QSystemTrayIcon::messageClicked, this, [this] {
+                showNormal();
+                raise();
+                activateWindow();
+                bottom_->setCurrentWidget(jobs_);
+            });
+        }
+        tray_->show();
+        tray_->showMessage(title, text, good ? QSystemTrayIcon::Information : QSystemTrayIcon::Warning, 10000);
+    }
+    if (!isActiveWindow())
+        QApplication::alert(this);
 }
 
 // Cancel applies to the selected job (or the job a selected step belongs to), while it can still be stopped.

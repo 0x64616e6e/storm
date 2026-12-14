@@ -96,6 +96,7 @@ RawInputs Collector::collect()
 {
     RawInputs in;
     in.privileged = geteuid() == 0;
+    in.now = QDateTime::currentSecsSinceEpoch();
     in.fusefsLoaded = modfind("fusefs") >= 0;
     // Which kinds of label the kernel turns into /dev nodes is a set of tunables.
     for (const char *kind : {"gpt", "gptid", "ufs", "ufsid", "msdosfs", "ext2fs", "ntfs", "iso9660", "disk_ident", "swaplinux"}) {
@@ -113,6 +114,7 @@ RawInputs Collector::collect()
             in.fstab = QString::fromUtf8(f.readAll());
     }
     if (!backupDir_.isEmpty()) {
+        in.geliBackups = QDir(backupDir_).entryList({"*-geli-backup-*.eli"}, QDir::Files, QDir::Name | QDir::Reversed).mid(0, 200);
         const QStringList files = QDir(backupDir_).entryList({"*-gpart-backup-*.txt"}, QDir::Files, QDir::Name | QDir::Reversed);
         for (const QString &name : files.mid(0, 200)) {
             QFile f(backupDir_ + QLatin1Char('/') + name);
@@ -129,7 +131,7 @@ RawInputs Collector::collect()
         const RunResult status = runCommand({"zpool", "status", "-j", "-p"});
         const RunResult sets = runCommand({"zfs", "list", "-Hp", "-t", "all", "-o",
             "name,type,used,avail,refer,mountpoint,mounted,origin,compression,compressratio,"
-            "encryption,canmount,readonly,guid,creation,userrefs,keystatus,encryptionroot"}, 60000);
+            "encryption,canmount,readonly,guid,creation,userrefs,keystatus,encryptionroot,written"}, 60000);
         in.zpoolList = QString::fromUtf8(list.out);
         in.zpoolStatusJson = status.out;
         in.zfsList = QString::fromUtf8(sets.out);

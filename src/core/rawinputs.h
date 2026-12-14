@@ -36,8 +36,10 @@ struct RawInputs {
     QString zpoolImport;                  // `zpool import`: pools that could be imported
     QString zpoolImportDestroyed;         // `zpool import -D`: destroyed pools that could be recovered
     QVector<QPair<QString, QString>> backups;  // saved partition tables: file name, contents
+    QStringList geliBackups;                   // saved GELI metadata: file names (the contents are binary)
     QJsonArray capabilities;              // detectCapabilities(); empty in tests means "assume present"
     bool privileged = false;
+    qint64 now = 0;  // seconds since the epoch when the inputs were collected; 0 = not known
     bool fusefsLoaded = false;            // the FUSE kernel module is present
     QMap<QString, bool> labelKinds;       // kern.geom.label.<kind>.enable
     QHash<QString, QString> deleteMethod; // disk name -> kern.cam.<driver>.<unit>.delete_method

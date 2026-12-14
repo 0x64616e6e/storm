@@ -527,6 +527,19 @@ struct Builder {
         }
     }
 
+    // GELI metadata saved by stormd. Like saved partition tables, they are tied to a device name only.
+    void geliBackups()
+    {
+        static const QRegularExpression name(QStringLiteral("^(\\d{8})-(\\d{6})-[0-9a-f]{8}-geli-backup-(.+)\\.eli$"));
+        for (const QString &file : in.geliBackups) {
+            const auto m = name.match(file);
+            if (!m.hasMatch())
+                continue;
+            const QDateTime taken = QDateTime::fromString(m.captured(1) + m.captured(2), "yyyyMMddHHmmss");
+            t.add("elibackup", file, QJsonObject{{"device", m.captured(3)}, {"taken", taken.toString("yyyy-MM-dd HH:mm:ss") + " UTC"}});
+        }
+    }
+
     void vdevs(const QString &pool, const QJsonObject &children, const QString &parent, const QString &cls)
     {
         for (const QJsonValue &cv : children) {
@@ -535,7 +548,7 @@ struct Builder {
                           {"class", cls.isEmpty() ? jstr(v["class"]) : cls},
                           {"state", jstr(v["state"])}, {"guid", jstr(v["guid"])}};
             for (const char *k : {"read_errors", "write_errors", "checksum_errors", "slow_ios",
-                                  "configured_ashift", "physical_ashift", "path"})
+                                  "configured_ashift", "physical_ashift", "path", "alloc_space", "total_space"})
                 if (v.contains(k))
                     a[k] = jstr(v[k]);
             const QString id = t.add("vdev", pool + '/' + jstr(v["guid"]), a);
@@ -579,10 +592,23 @@ struct Builder {
                 if (state == "SCANNING") {
                     const qint64 total = number("to_examine"), done = number("issued");
                     const bool paused = number("scrub_pause") != 0;
+                    // How long the rest will take, the way zpool status works it out: what this pass
+                    // has got through, over the time it has been running (not counting pauses).
+                    QString left;
+                    const qint64 elapsed = in.now - number("pass_start") - number("scrub_spent_paused");
+                    const qint64 passDone = number("issued_bytes_per_scan"), remaining = total - number("skipped") - done;
+                    if (!paused && in.now > 0 && elapsed >= 30 && passDone > 0 && remaining > 0) {
+                        const qint64 secs = qint64(double(remaining) / (double(passDone) / double(elapsed)));
+                        a["scanSecondsLeft"] = secs;
+                        left = secs >= 172800 ? QStringLiteral(", about %1 days left").arg(secs / 86400)
+                             : secs >= 7200 ? QStringLiteral(", about %1 hours left").arg((secs + 1800) / 3600)
+                             : secs >= 120 ? QStringLiteral(", about %1 minutes left").arg((secs + 30) / 60)
+                                           : QStringLiteral(", less than 2 minutes left");
+                    }
                     a["scanSummary"] = QStringLiteral("%1 %2, %3% done (%4 of %5 checked)")
                                            .arg(what, paused ? "paused" : "in progress")
                                            .arg(total > 0 ? done * 100.0 / total : 0.0, 0, 'f', 1)
-                                           .arg(humanSize(done), humanSize(total));
+                                           .arg(humanSize(done), humanSize(total)) + left;
                 } else if (state == "FINISHED") {
                     a["scanSummary"] = QStringLiteral("last %1 finished %2, %3 error(s)")
                                            .arg(what, QDateTime::fromSecsSinceEpoch(number("end_time")).toString("yyyy-MM-dd HH:mm")).arg(number("errors"));
@@ -629,6 +655,8 @@ struct Builder {
                 if (snap)
                     a["holds"] = f[15].toInt();
             }
+            if (f.size() >= 19 && f[18] != "-")  // written since the previous snapshot (for a dataset: since its latest)
+                a["written"] = f[18].toLongLong();
             if (f.size() >= 18 && !snap) {  // encryption state: whether the key is loaded, and whose key it is
                 a["keystatus"] = f[16];
                 a["encryptionroot"] = f[17];
@@ -709,6 +737,7 @@ Topology buildTopology(const RawInputs &in)
     b.mounts();
     b.fstab();
     b.backups();
+    b.geliBackups();
     // What this system cannot do, so that actions can say why and how to fix it.
     for (const QJsonValue &c : in.capabilities)
         if (!c.toObject().value("available").toBool())

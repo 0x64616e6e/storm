@@ -245,6 +245,39 @@ void JobManager::runStep(const QString &id, int index)
             return;
         }
     }
+    // Some tools write or read a saved file themselves (binary data that cannot go through
+    // a pipe as text). They get a path of ours in place of a marker.
+    QString outFile;
+    if (rec.argv.contains(kSaveMarker) || rec.argv.contains(kSavedMarker)) {
+        QString why;
+        if (rec.argv.contains(kSaveMarker)) {
+            static const QRegularExpression unsafe(QStringLiteral("[^A-Za-z0-9._-]"));
+            QString label = rec.capture;
+            label.replace(unsafe, "_");
+            const QString dir = journal_->backupDir();
+            outFile = QStringLiteral("%1/%2-%3-%4").arg(dir, QDateTime::currentDateTimeUtc().toString("yyyyMMdd-HHmmss"), j->id.left(8), label);
+            if (rec.capture.isEmpty() || label.startsWith('.'))
+                why = "the step does not say what to call the saved file";
+            else if (!QDir().mkpath(dir) || QFileInfo::exists(outFile))
+                why = QStringLiteral("cannot create %1").arg(outFile);
+        }
+        if (why.isEmpty() && rec.argv.contains(kSavedMarker) && rec.stdinBackup.isEmpty())
+            why = "the step does not say which saved file to use";
+        if (!why.isEmpty()) {
+            rec.error = why;
+            rec.finished = rec.started;
+            finish(*j, "failed", QStringLiteral("%1: %2. Nothing has been changed by this step.").arg(rec.description, why));
+            return;
+        }
+        for (QString &a : rec.argv) {
+            if (a == kSaveMarker)
+                a = outFile;
+            else if (a == kSavedMarker)
+                a = input;
+        }
+        if (rec.argv.contains(input))
+            input = QProcess::nullDevice();  // the command opens the file itself
+    }
     auto *p = new QProcess(this);
     procs_.insert(id, p);
     p->setProcessEnvironment(cleanEnvironment());
@@ -266,15 +299,24 @@ void JobManager::runStep(const QString &id, int index)
                 text.replace(QString::fromUtf8(value), QStringLiteral("[secret]"));
         return text;
     };
-    connect(p, &QProcess::readyReadStandardOutput, this, [this, id, index, p, scrubbed] {
+    // Output of a long step reaches clients while it runs, at most once a second.
+    auto progress = [this] {
+        if (!progressClock_.isValid() || progressClock_.elapsed() >= 1000) {
+            progressClock_.start();
+            emit changed();
+        }
+    };
+    connect(p, &QProcess::readyReadStandardOutput, this, [this, id, index, p, scrubbed, progress] {
         if (Job *job = find(id))
             job->steps[index].out = scrubbed(job->steps[index].out + QString::fromUtf8(p->readAllStandardOutput())).left(kMaxCapture);
+        progress();
     });
-    connect(p, &QProcess::readyReadStandardError, this, [this, id, index, p, scrubbed] {
+    connect(p, &QProcess::readyReadStandardError, this, [this, id, index, p, scrubbed, progress] {
         if (Job *job = find(id))
             job->steps[index].err = scrubbed(job->steps[index].err + QString::fromUtf8(p->readAllStandardError())).left(kMaxCapture);
+        progress();
     });
-    auto done = [this, id, index, p](const QString &startError) {
+    auto done = [this, id, index, p, outFile](const QString &startError) {
         if (!procs_.contains(id))
             return;  // already handled (errorOccurred and finished can both fire)
         procs_.remove(id);
@@ -291,6 +333,8 @@ void JobManager::runStep(const QString &id, int index)
         const bool crashed = p->exitStatus() != QProcess::NormalExit;
         r.exitCode = crashed ? -1 : p->exitCode();
         const bool bad = crashed || (r.exitCode != 0 && !r.okExits.contains(r.exitCode));
+        if (bad && !outFile.isEmpty())
+            QFile::remove(outFile);  // whatever a failed command left behind is not a usable copy
         if (job->cancelRequested && bad) {
             finish(*job, "cancelled", "Cancelled while running: " + r.description);
         } else if (bad) {
@@ -300,7 +344,16 @@ void JobManager::runStep(const QString &id, int index)
             finish(*job, "cancelled", "Cancelled after: " + r.description);
         } else {
             // A backup step only counts if its output is safely on disk.
-            if (!r.capture.isEmpty()) {
+            if (!outFile.isEmpty()) {  // the command wrote the file itself: it must be there, and private
+                QFile saved(outFile);
+                if (saved.size() <= 0 || !saved.setPermissions(QFile::ReadOwner | QFile::WriteOwner)) {
+                    saved.remove();
+                    r.error = "the command did not write the file it was asked to save";
+                    finish(*job, "failed", QStringLiteral("%1: %2. Nothing has been changed.").arg(r.description, r.error));
+                    return;
+                }
+                r.savedTo = outFile;
+            } else if (!r.capture.isEmpty()) {
                 QString why;
                 r.savedTo = saveBackup(*job, r, &why);
                 if (r.savedTo.isEmpty()) {
@@ -318,6 +371,7 @@ void JobManager::runStep(const QString &id, int index)
             done(p->errorString());
     });
     p->start(prog, rec.argv.mid(1));
+    emit changed();  // a step has started: clients show which one
     if (!secret.isEmpty()) {  // on standard input, one line, never on the command line
         p->write(secret + '\n');
         p->closeWriteChannel();
@@ -379,6 +433,15 @@ bool JobManager::applyFstabEdit(const Job &job, StepRecord &step, QString *error
     } else if (action == "remove") {
         if (!f.removeLine(line, error))
             return false;
+    } else if (action == "replace") {
+        const QString newLine = step.edit.value("newLine").toString();
+        const Fstab::Line parsed = Fstab::parse(newLine + '\n').lines().value(0);
+        if (!parsed.isEntry || Fstab::format(parsed.entry) != newLine) {
+            *error = "the new entry is not a well-formed fstab line";
+            return false;
+        }
+        if (!f.replaceLine(line, parsed.entry, error))
+            return false;
     } else {
         *error = QStringLiteral("unknown edit '%1'").arg(action);
         return false;
@@ -397,7 +460,8 @@ bool JobManager::applyFstabEdit(const Job &job, StepRecord &step, QString *error
         *error = QStringLiteral("cannot write %1: %2").arg(fstabPath_, out.errorString());
         return false;
     }
-    step.out = QStringLiteral("%1 %2\n").arg(action == "add" ? "+" : "-", line);
+    step.out = action == "replace" ? QStringLiteral("- %1\n+ %2\n").arg(line, step.edit.value("newLine").toString())
+                                   : QStringLiteral("%1 %2\n").arg(action == "add" ? "+" : "-", line);
     return true;
 }
 

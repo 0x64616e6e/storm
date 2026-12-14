@@ -35,6 +35,8 @@ public:
     // Removes the one line that reads exactly `raw`. Refuses if it is absent
     // or ambiguous, which means the file changed since it was last read.
     bool removeLine(const QString &raw, QString *error);
+    // Replaces the one line that reads exactly `raw` with a new entry, in the same place.
+    bool replaceLine(const QString &raw, const FstabEntry &e, QString *error);
 
 private:
     QVector<Line> lines_;

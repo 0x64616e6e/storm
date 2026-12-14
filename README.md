@@ -91,17 +91,20 @@ Operations:
 - **Mounting:** mount and unmount, including NTFS and exFAT through FUSE.
   Unmount shows what is using the filesystem and has whole-tree and forced
   variants.
-- **/etc/fstab:** add and remove entries, with the exact line shown first.
+- **/etc/fstab:** add, change and remove entries, with the exact lines shown first.
 - **Partition tables:** create (GPT, MBR, BSD), destroy, save, restore a saved
   one, repair a corrupt one.
 - **Partitions:** add in free space, delete, resize, change type or label, set
-  boot attributes, install BIOS boot code.
+  boot attributes, install BIOS boot code, copy the FreeBSD UEFI loader onto a
+  mounted EFI system partition.
 - **Filesystems:** format as UFS, FAT, ext2/3/4, NTFS or exFAT, optionally
   mounting and adding to fstab in the same plan; check and repair all five;
   resize ext; grow and tune UFS; change labels.
 - **Swap:** on and off.
 - **GEOM labels:** give a device a glabel label, rename it, remove it.
-- **GELI encryption:** set up a device, unlock and lock it, destroy its keys.
+- **GELI encryption:** set up a device with a passphrase, a key file or both;
+  unlock and lock it; change its key; save and restore its metadata; choose
+  whether it is unlocked at boot; destroy its keys.
 - **GEOM arrays:** create a gmirror, gstripe or gconcat and destroy it; add,
   remove and rebuild mirror members; forget missing ones. A multipath device is
   shown as one disk with its paths, which can be failed, restored and switched.
@@ -110,10 +113,13 @@ Operations:
 - **Devices:** look for new ones, re-read size, spin down and up, eject.
 - **ZFS pools:** create (stripe, mirror, striped mirrors, raidz1-3), import
   (including destroyed pools), export, rename, destroy; start, pause, resume
-  and stop a scrub; TRIM free space; change pool properties; enable new features.
+  and stop a scrub, with an estimate of the time left; TRIM free space; change
+  pool properties; enable new features; install BIOS boot code on every disk
+  of the pool in one go.
 - **ZFS pool devices:** take offline and bring online, clear error counters,
   replace, attach and detach mirror members, add data, log, cache, special and
-  spare devices, remove log, cache and spare devices.
+  spare devices, remove log, cache and spare devices, and remove a single
+  disk or mirror that holds data where ZFS can move that data elsewhere.
 - **ZFS datasets:** create filesystems and volumes, rename and move, promote
   clones, destroy; change any property or reset it to its inherited value;
   create snapshots (optionally recursive); create encrypted datasets, unlock and
@@ -121,12 +127,13 @@ Operations:
 - **ZFS snapshots:** roll back, clone, hold and release, destroy one, a range,
   or the same name on all datasets below, with the space ZFS says it would free.
 
-The GUI can cancel jobs and browse the audit history.
+The GUI can cancel jobs and browse the audit history. A running job shows the
+step it is on, how long it has been going and the last line the tool printed;
+when a long job ends, the desktop is notified.
 
 Not implemented yet:
-changing a GELI passphrase and unlocking at boot, creating multipath devices,
-whole-device sanitize, UEFI loader management and
-write-cache control.
+creating multipath devices, whole-device sanitize, firmware (UEFI) boot entries,
+write-cache control and a visual builder for pool layouts.
 
 ## License
 

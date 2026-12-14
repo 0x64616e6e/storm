@@ -1138,6 +1138,47 @@ private slots:
             return p.steps.isEmpty() ? QStringList{"BLOCKED: " + p.blockers.join(' ')} : p.steps.last().argv;
         };
 
+        // One step per pool disk that has a boot partition: tank is on ada0p3 and ada1p3, and only ada1 has one.
+        Plan pb = makePlan(t, "zpool.bootcode", "pool:tank", {}, ctx());
+        QVERIFY2(pb.executable(), qPrintable(pb.blockers.join(' ')));
+        QCOMPARE(pb.steps.size(), 1);
+        QCOMPARE(pb.steps[0].argv, QStringList({"gpart", "bootcode", "-b", "/boot/pmbr", "-p", "/boot/gptzfsboot", "-i", "2", "ada1"}));
+        QCOMPARE(pb.affected, QStringList({"ada1p2"}));
+        QVERIFY(!pb.warnings.filter("EFI system partition").isEmpty() && !pb.warnings.filter("no boot filesystem set").isEmpty());
+        QVERIFY(validatePlan(pb, t, ctx()).isEmpty());
+        QVERIFY(makePlan(buildTopology(inputs()), "zpool.bootcode", "pool:tank", {}, ctx()).blockers.join(' ').contains("has a freebsd-boot partition"));
+        QVERIFY(makePlan(t, "zpool.bootcode", "pool:scratch", {}, ctx()).blockers.join(' ').contains("has a freebsd-boot partition"));
+
+        // UEFI: the loader is a file, copied into the mounted EFI system partition.
+        RawInputs efi = inputs();
+        efi.fstyp.insert("ada0p1", "msdosfs");
+        const Topology te = buildTopology(efi);
+        Plan pe = makePlan(te, "efi.loader", "partition:ada0p1", {}, ctx());
+        QVERIFY2(pe.executable(), qPrintable(pe.blockers.join(' ')));
+        QCOMPARE(pe.steps.size(), 2);
+        QCOMPARE(pe.steps[0].argv, QStringList({"mkdir", "-p", "/boot/efi/efi/freebsd"}));
+        QCOMPARE(pe.steps[1].argv, QStringList({"cp", "/boot/loader.efi", "/boot/efi/efi/freebsd/loader.efi"}));
+        QVERIFY(!pe.warnings.filter("is not saved").isEmpty());
+        pe = makePlan(te, "efi.loader", "partition:ada0p1", {{"fallback", true}}, ctx());
+        QCOMPARE(pe.steps.size(), 4);
+        QVERIFY(pe.steps[3].argv[2].startsWith("/boot/efi/efi/boot/boot") && pe.steps[3].argv[2].endsWith(".efi"));
+        QVERIFY(!pe.warnings.filter("another operating system").isEmpty());
+        QVERIFY(makePlan(te, "efi.loader", "partition:ada1p1", {}, ctx()).blockers.join(' ').contains("is not mounted"));
+        QVERIFY(makePlan(te, "efi.loader", "partition:ada0p3", {}, ctx()).blockers.join(' ').contains("Not an EFI system partition"));
+        RawInputs noLoader = efi;
+        noLoader.capabilities = {QJsonObject{{"id", "boot.efi"}, {"available", false}, {"detail", "Missing: /boot/loader.efi."}, {"hint", "base"}}};
+        QVERIFY(makePlan(buildTopology(noLoader), "efi.loader", "partition:ada0p1", {}, ctx()).blockers.join(' ').contains("Missing: /boot/loader.efi"));
+        {
+            QStringList l;
+            for (const Action &a : actionsFor(te, "partition:ada0p1"))
+                l << a.op + (a.enabled ? "" : "!");
+            QVERIFY(l.contains("efi.loader"));
+            l.clear();
+            for (const Action &a : actionsFor(t, "pool:tank"))
+                l << a.op + (a.enabled ? "" : "!");
+            QVERIFY(l.contains("zpool.bootcode"));
+        }
+
         // GPT: protective MBR code on the disk, the loader into the freebsd-boot partition.
         Plan p = makePlan(t, "gpart.bootcode", "partition:ada1p2", {}, ctx());
         QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
@@ -1599,8 +1640,8 @@ private slots:
             return in;
         };
         const Topology t = buildTopology(inputs());
-        auto why = [](const Topology &topo, const QString &op, const QString &node) {
-            const Plan p = makePlan(topo, op, node, {}, PlanContext());
+        auto why = [](const Topology &topo, const QString &op, const QString &node, const QJsonObject &params = {}) {
+            const Plan p = makePlan(topo, op, node, params, PlanContext());
             return p.steps.isEmpty() ? p.blockers.join(' ') : QString("<executable>");
         };
 
@@ -1661,8 +1702,71 @@ private slots:
             return l;
         };
         QCOMPARE(ops(t, "disk:ada4"), QStringList{"geli.init(advanced)"});
-        QCOMPARE(ops(locked, "disk:ada4"), QStringList({"geli.attach", "geli.kill(advanced)"}));
-        QCOMPARE(ops(open, "disk:ada4"), QStringList{"geli.kill(advanced)"});
+        QCOMPARE(ops(locked, "disk:ada4"), QStringList({"geli.attach", "geli.setkey", "geli.backup", "geli.boot(advanced)", "geli.kill(advanced)"}));
+        QCOMPARE(ops(open, "disk:ada4"), QStringList({"geli.setkey", "geli.backup", "geli.boot(advanced)", "geli.kill(advanced)"}));
+
+        // A key can be a passphrase, a key file, or both.
+        p = makePlan(t, "geli.init", "disk:ada4", {{"keyfile", "/root/ada4.key"}}, PlanContext());
+        QCOMPARE(p.steps[0].argv, QStringList({"geli", "init", "-s", "4096", "-e", "AES-XTS", "-l", "256", "-J", "-", "-K", "/root/ada4.key", "ada4"}));
+        QCOMPARE(p.steps[1].argv, QStringList({"geli", "attach", "-j", "-", "-k", "/root/ada4.key", "ada4"}));
+        p = makePlan(locked, "geli.attach", "disk:ada4", {{"keyfile", "/root/ada4.key"}, {"passphrase", false}}, PlanContext());
+        QCOMPARE(p.steps[0].argv, QStringList({"geli", "attach", "-p", "-k", "/root/ada4.key", "ada4"}));
+        QVERIFY(p.secrets.isEmpty() && p.steps[0].stdinSecret.isEmpty());
+        QVERIFY(!p.warnings.filter("anyone who can read the key file").isEmpty());
+        QVERIFY(why(locked, "geli.attach", "disk:ada4", {{"passphrase", false}}).contains("a passphrase, a key file, or both"));
+        for (const char *bad : {"relative.key", "-", "/etc/../root/key", "/root/"})
+            QVERIFY2(why(locked, "geli.attach", "disk:ada4", {{"keyfile", bad}}).contains("absolute path"), bad);
+
+        // Changing the passphrase: only on an unlocked device, so the old one need not be asked for.
+        p = makePlan(open, "geli.setkey", "disk:ada4", {}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"geli", "setkey", "-J", "-", "ada4"}));
+        QCOMPARE(p.steps[0].stdinSecret, QString("passphrase"));
+        QVERIFY(p.secrets[0].confirm);
+        QVERIFY(!p.warnings.filter("still opens the device with the old passphrase").isEmpty());
+        QVERIFY(why(locked, "geli.setkey", "disk:ada4").contains("Unlock ada4 first"));
+        QVERIFY(why(t, "geli.setkey", "disk:ada4").contains("does not look like a GELI device"));
+
+        // Saving the metadata: geli writes the file itself, at a path stormd fills in.
+        p = makePlan(locked, "geli.backup", "disk:ada4", {}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"geli", "backup", "ada4", kSaveMarker}));
+        QCOMPARE(p.steps[0].capture, QString("geli-backup-ada4.eli"));
+        QCOMPARE(p.danger, Danger::Routine);
+
+        // Restoring it: from a saved copy for a device of this name, typed, and only while locked.
+        QVERIFY(why(locked, "geli.restore", "disk:ada4").contains("No saved metadata"));
+        auto withSaved = [&](bool attached) {
+            RawInputs in = with(true, attached);
+            in.geliBackups = {"20261210-101500-abcdef12-geli-backup-ada4.eli", "20261101-090000-12345678-geli-backup-ada4.eli",
+                              "20261201-090000-12345678-geli-backup-ada3.eli", "junk.eli"};
+            return buildTopology(in);
+        };
+        const Topology saved = withSaved(false);
+        QCOMPARE(saved.ofKind("elibackup").size(), 3);
+        p = makePlan(saved, "geli.restore", "disk:ada4", {}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"geli", "restore", kSavedMarker, "ada4"}));
+        QCOMPARE(p.steps[0].stdinBackup, QString("20261210-101500-abcdef12-geli-backup-ada4.eli"));  // newest by default
+        QCOMPARE(p.danger, Danger::Destructive);
+        QVERIFY(!p.confirmToken.isEmpty());
+        QVERIFY(why(saved, "geli.restore", "disk:ada4", {{"backup", "20261201-090000-12345678-geli-backup-ada3.eli"}}).contains("Choose one of the saved copies"));
+        QVERIFY(why(saved, "geli.restore", "disk:ada4", {{"backup", "../../etc/passwd"}}).contains("Choose one of the saved copies"));
+        QVERIFY(why(withSaved(true), "geli.restore", "disk:ada4").contains("Lock it first"));
+        QVERIFY(ops(saved, "disk:ada4").contains("geli.restore(advanced)"));
+
+        // Unlocking at boot, three ways.
+        p = makePlan(locked, "geli.boot", "disk:ada4", {{"when", "ask for the passphrase early, before the system starts"}}, PlanContext());
+        QCOMPARE(p.steps[0].argv, QStringList({"geli", "configure", "-b", "ada4"}));
+        QCOMPARE(p.steps[1].argv, QStringList({"sysrc", "-f", "/boot/loader.conf", "geom_eli_load=YES"}));
+        QVERIFY(p.preview.contains("geom_eli_load"));
+        p = makePlan(locked, "geli.boot", "disk:ada4", {{"when", "unlock during startup (rc.conf)"}}, PlanContext());
+        QCOMPARE(p.steps.size(), 1);
+        QCOMPARE(p.steps[0].argv, QStringList({"sysrc", "geli_devices+=ada4"}));
+        p = makePlan(locked, "geli.boot", "disk:ada4", {{"when", "do not unlock at boot"}}, PlanContext());
+        QCOMPARE(p.steps[0].argv, QStringList({"geli", "configure", "-B", "ada4"}));
+        QCOMPARE(p.steps[1].argv, QStringList({"sysrc", "geli_devices-=ada4"}));
+        QVERIFY(why(locked, "geli.boot", "disk:ada4", {{"when", "sometimes"}}).contains("Choose when"));
         QCOMPARE(ops(open, "geom:ada4.eli"), QStringList{"geli.detach"});
         QVERIFY(ops(t, "disk:ada0").isEmpty());
     }
@@ -2071,6 +2175,24 @@ private slots:
         // A running scrub can be paused or stopped, and shows how far it is.
         const Topology running = buildTopology(withScan({{"function", "SCRUB"}, {"state", "SCANNING"}, {"to_examine", "1000"}, {"issued", "421"}, {"scrub_pause", "0"}}));
         QCOMPARE(running.node("pool:tank")->str("scanSummary"), QString("scrub in progress, 42.1% done (421 B of 1000 B checked)"));
+        // With the time known, the rest is estimated from how fast this pass has gone, pauses not counted.
+        RawInputs timed = withScan({{"function", "RESILVER"}, {"state", "SCANNING"}, {"to_examine", "1000"}, {"issued", "400"}, {"scrub_pause", "0"},
+                                    {"pass_start", "1000"}, {"scrub_spent_paused", "20"}, {"issued_bytes_per_scan", "400"}, {"skipped", "0"}});
+        timed.now = 1120;  // 100 s of work for 400 B: 600 B more take 150 s
+        QCOMPARE(buildTopology(timed).node("pool:tank")->str("scanSummary"),
+                 QString("resilver in progress, 40.0% done (400 B of 1000 B checked), about 3 minutes left"));
+        QCOMPARE(buildTopology(timed).node("pool:tank")->num("scanSecondsLeft"), qint64(150));
+        timed.now = 1025;  // too early to say
+        QVERIFY(!buildTopology(timed).node("pool:tank")->str("scanSummary").contains("left"));
+
+        // "written" comes with the dataset list when the collector asked for it; defaults come from STORM's table.
+        RawInputs wr = inputs();
+        wr.zfsList = "tank/home@monday\tsnapshot\t100\t900\t50\t-\t-\t-\tlz4\t1.50\toff\ton\toff\tg1\t1700000000\t0\t-\t-\t4096\n";
+        QCOMPARE(buildTopology(wr).node("snapshot:tank/home@monday")->num("written"), qint64(4096));
+        QVERIFY(!buildTopology(inputs()).node("snapshot:tank/home@monday")->attrs.contains("written"));
+        QCOMPARE(datasetPropertyInfo("recordsize").defaultValue, QString("131072"));
+        QCOMPARE(datasetPropertyInfo("compression").defaultValue, QString("on"));
+        QVERIFY(datasetPropertyInfo("mountpoint").defaultValue.isEmpty() && datasetPropertyInfo("used").defaultValue.isEmpty());
         QCOMPARE(ops(running), QStringList({"zpool.scrub!", "zpool.scrub.pause", "zpool.scrub.stop", "zpool.upgrade!"}));
         QCOMPARE(argv(running, "zpool.scrub.pause"), QStringList({"zpool", "scrub", "-p", "tank"}));
         QCOMPARE(argv(running, "zpool.scrub.stop"), QStringList({"zpool", "scrub", "-s", "tank"}));
@@ -2258,7 +2380,42 @@ private slots:
         QCOMPARE(logged.node("vdev:tank/301")->str("class"), QString("logs"));
         QCOMPARE(argv(logged, "vdev.remove", "vdev:tank/301"), QStringList({"zpool", "remove", "tank", "301"}));
         QVERIFY(ops(logged, "vdev:tank/301").contains("vdev.remove"));
-        QVERIFY(argv(t, "vdev.remove", half)[0].contains("Only cache, log and spare devices"));
+        QVERIFY(argv(t, "vdev.remove", half)[0].contains("remove that group as a whole"));
+
+        // A device that holds data can be removed when ZFS can move its data elsewhere.
+        auto twoTop = [](const QString &secondType, qint64 alloc, const QString &secondAshift) {
+            RawInputs in = inputs();
+            QJsonObject root = QJsonDocument::fromJson(in.zpoolStatusJson).object();
+            QJsonObject pools = root["pools"].toObject(), tank = pools["tank"].toObject();
+            QJsonObject vdevs = tank["vdevs"].toObject(), top = vdevs["tank"].toObject(), groups = top["vdevs"].toObject();
+            QJsonObject first = groups["mirror-0"].toObject();
+            first["alloc_space"] = QString::number(alloc);
+            first["total_space"] = "1000";
+            first["configured_ashift"] = "12";
+            groups["mirror-0"] = first;
+            groups["second"] = QJsonObject{{"name", "second"}, {"vdev_type", secondType}, {"guid", "400"}, {"class", "normal"},
+                                           {"state", "ONLINE"}, {"alloc_space", "100"}, {"total_space", "1000"}, {"configured_ashift", secondAshift}};
+            top["vdevs"] = groups;
+            vdevs["tank"] = top;
+            tank["vdevs"] = vdevs;
+            pools["tank"] = tank;
+            root["pools"] = pools;
+            in.zpoolStatusJson = QJsonDocument(root).toJson();
+            return buildTopology(in);
+        };
+        QVERIFY2(argv(t, "vdev.remove", "vdev:tank/100")[0].contains("only data device"), qPrintable(argv(t, "vdev.remove", "vdev:tank/100")[0]));
+        QVERIFY(ops(t, "vdev:tank/100").contains("vdev.remove(advanced)!"));
+        const Topology two = twoTop("disk", 500, "12");
+        p = makePlan(two, "vdev.remove", "vdev:tank/100", {}, PlanContext());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"zpool", "remove", "tank", "100"}));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("tank"));
+        QVERIFY(!p.changes.filter("becomes smaller").isEmpty() && !p.warnings.filter("permanent table").isEmpty());
+        QVERIFY(ops(two, "vdev:tank/100").contains("vdev.remove(advanced)") && ops(two, "vdev:tank/400").contains("vdev.remove(advanced)"));
+        QVERIFY(argv(twoTop("disk", 950, "12"), "vdev.remove", "vdev:tank/100")[0].contains("have only 900 B free"));
+        QVERIFY(argv(twoTop("raidz1", 500, "12"), "vdev.remove", "vdev:tank/100")[0].contains("raidz or draid"));
+        QVERIFY(argv(twoTop("disk", 500, "9"), "vdev.remove", "vdev:tank/100")[0].contains("different sector size"));
         QVERIFY(argv(t, "vdev.rewire", half)[0].contains("Unknown operation"));
         QVERIFY(ops(t, "pool:tank").contains("vdev.add") && ops(t, "pool:tank").contains("vdev.clear"));
     }
@@ -2700,7 +2857,95 @@ private slots:
         QVERIFY(ops("partition:ada1p2").contains("fstab.add"));
         QVERIFY(ops("partition:ada0p3").contains("fstab.add!"));
         QVERIFY(!ops("disk:ada0").contains("fstab.add") && !ops("disk:ada0").contains("fstab.add!"));
-        QCOMPARE(ops("fstab:/data"), QStringList{"fstab.remove"});
+        QCOMPARE(ops("fstab:/data"), (QStringList{"fstab.change", "fstab.remove"}));
+
+        // Changing an entry rewrites that one line in place; device, type, dump and pass are kept.
+        p = makePlan(t, "fstab.change", "fstab:/data", {{"mountpoint", "/mnt"}, {"options", "rw,noatime"}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].edit, (QJsonObject{{"action", "replace"}, {"line", "/dev/ada9p1 /data ufs rw 2 2"},
+                                               {"newLine", "/dev/ada9p1\t/mnt\tufs\trw,noatime\t2\t2"}}));
+        QVERIFY(p.preview.contains("- /dev/ada9p1 /data ufs rw 2 2") && p.preview.contains("+ /dev/ada9p1\t/mnt"));
+        QVERIFY(p.locks.contains("file:/etc/fstab"));
+        QVERIFY(validatePlan(p, t, ctx()).isEmpty());
+        QVERIFY(makePlan(t, "fstab.change", "fstab:/data", {}, ctx()).blockers.join(' ').contains("Nothing would change"));
+        QVERIFY(makePlan(t, "fstab.change", "fstab:/data", {{"mountpoint", "/boot/efi"}}, ctx()).blockers.join(' ').contains("already has an entry"));
+        QVERIFY(!makePlan(t, "fstab.change", "fstab:/data", {{"mountpoint", "relative"}}, ctx()).executable());
+        QVERIFY(!makePlan(t, "fstab.change", "fstab:/data", {{"options", "rw noatime"}}, ctx()).executable());
+        QVERIFY(!makePlan(t, "fstab.change", "fstab:/data", {{"options", "rw\n/dev/x"}}, ctx()).executable());
+        QVERIFY(!makePlan(buildTopology(root), "fstab.change", "fstab:/", {{"mountpoint", "/mnt"}}, ctx()).executable());
+        QVERIFY(makePlan(buildTopology(root), "fstab.change", "fstab:/", {{"options", "rw,noatime"}}, ctx()).executable());
+    }
+
+    void commandsCanWriteAndReadSavedFilesThemselves()
+    {
+        QTemporaryDir dir;
+        const QString source = dir.filePath("source.bin");
+        {
+            QFile f(source);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QByteArray("\x00\xff\x80 binary \x01", 12));
+        }
+        Journal journal(dir.filePath("audit.jsonl"));
+        JobManager jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
+                        [](const Plan &, const Topology &) { return QString(); }, &journal);
+        auto run = [&](const Step &step) {
+            Plan p;
+            p.title = "t";
+            p.steps = {step};
+            QString err;
+            const QString id = jobs.submit(p, "u", 1, &err);
+            [&] { QTRY_VERIFY(jobs.job(id)->done()); }();
+            return *jobs.job(id);
+        };
+        // The marker becomes a new file in the backup directory, private to the daemon's user.
+        const Job saved = run({"Save", {"cp", source, kSaveMarker}, true, "geli-backup-md9.eli"});
+        QCOMPARE(saved.state, QString("succeeded"));
+        const QFileInfo file(saved.steps[0].savedTo);
+        QCOMPARE(file.absolutePath(), journal.backupDir());
+        QVERIFY2(QRegularExpression("^\\d{8}-\\d{6}-[0-9a-f]{8}-geli-backup-md9\\.eli$").match(file.fileName()).hasMatch(), qPrintable(file.fileName()));
+        QCOMPARE(file.size(), qint64(12));
+        QCOMPARE(QFile(file.filePath()).permissions() & (QFile::ReadGroup | QFile::ReadOther | QFile::WriteGroup | QFile::WriteOther), QFile::Permissions());
+        QCOMPARE(saved.steps[0].argv, QStringList({"cp", source, file.filePath()}));  // the record shows what really ran
+        // The other marker becomes the path of a saved file named by the plan, and only by its bare name.
+        QCOMPARE(run({"Compare", {"cmp", source, kSavedMarker}, true, {}, {}, file.fileName()}).state, QString("succeeded"));
+        QCOMPARE(run({"Compare", {"cmp", source, kSavedMarker}, true, {}, {}, "../source.bin"}).state, QString("failed"));
+        QCOMPARE(run({"Compare", {"cmp", source, kSavedMarker}, true, {}, {}, "no-such-file.eli"}).state, QString("failed"));
+        QCOMPARE(run({"Compare", {"cmp", source, kSavedMarker}, true}).state, QString("failed"));
+        // A step that does not name its file, or a command that writes nothing, is a failure and leaves nothing behind.
+        QCOMPARE(run({"Save", {"cp", source, kSaveMarker}, true}).state, QString("failed"));
+        const int before = QDir(journal.backupDir()).entryList(QDir::Files).size();
+        QCOMPARE(run({"Save", {"true", kSaveMarker}, true, "geli-backup-md9.eli"}).state, QString("failed"));
+        QCOMPARE(run({"Save", {"cp", dir.filePath("missing"), kSaveMarker}, true, "geli-backup-md9.eli"}).state, QString("failed"));
+        QCOMPARE(QDir(journal.backupDir()).entryList(QDir::Files).size(), before);
+    }
+
+    void runningJobsReportTheirStepAndOutput()
+    {
+        QTemporaryDir dir;
+        Journal journal(dir.filePath("audit.jsonl"));
+        JobManager jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
+                        [](const Plan &, const Topology &) { return QString(); }, &journal);
+        // What a client would have seen at each announcement.
+        QStringList seen;
+        QString id;
+        connect(&jobs, &JobManager::changed, this, [&] {
+            if (const Job *j = jobs.job(id)) {
+                const QJsonObject o = j->toJson();
+                const QJsonObject second = o["steps"].toArray()[1].toObject();
+                seen << o["state"].toString() + '/' + (second["started"].toString().isEmpty() ? "-" : second["finished"].toString().isEmpty() ? "running" : "done")
+                            + '/' + second["stdout"].toString().simplified();
+            }
+        });
+        Plan p;
+        p.title = "t";
+        p.steps = {{"First", {"true"}, true}, {"Second", {"sh", "-c", "echo one; sleep 2; echo two"}, true}};
+        QString err;
+        id = jobs.submit(p, "u", 1, &err);
+        QTRY_VERIFY_WITH_TIMEOUT(jobs.job(id)->done(), 10000);
+        QCOMPARE(jobs.job(id)->state, QString("succeeded"));
+        QVERIFY2(seen.contains("running/running/"), qPrintable(seen.join(" | ")));     // the step was announced as it started
+        QVERIFY2(seen.contains("running/running/one"), qPrintable(seen.join(" | ")));  // and its output while it ran
+        QCOMPARE(seen.last(), QString("succeeded/done/one two"));
     }
 
     void fstabEditsAreAppliedByTheDaemonWithABackup()
@@ -2751,6 +2996,29 @@ private slots:
             QVERIFY2(j.error.contains("was not changed"), qPrintable(j.error));
             QCOMPARE(read(), withEntry);
         }
+
+        // Replace: the line changes where it stands, and nothing else does.
+        auto replace = [&](const QString &from, const QString &to) {
+            Plan p;
+            p.title = "t";
+            p.steps = {{"Edit fstab", {}, true, {}, QJsonObject{{"action", "replace"}, {"line", from}, {"newLine", to}}}};
+            QString err;
+            const QString id = jobs.submit(p, "u", 1, &err);
+            [&] { QTRY_VERIFY(jobs.job(id)->done()); }();
+            return *jobs.job(id);
+        };
+        const QString changed = "/dev/msdosfs/STICK\t/media/other\tmsdosfs\tro,noauto\t2\t2";
+        QCOMPARE(replace(line, "garbage").state, QString("failed"));
+        QCOMPARE(replace(line, changed + "\n/dev/evil\t/x\tufs\trw\t0\t0").state, QString("failed"));
+        QCOMPARE(replace(line, "/dev/msdosfs/STICK\t/boot/efi\tmsdosfs\trw\t2\t2").state, QString("failed"));  // taken
+        QCOMPARE(read(), withEntry);
+        const Job rep = replace(line, changed);
+        QCOMPARE(rep.state, QString("succeeded"));
+        QCOMPARE(read(), original + changed.toUtf8() + "\n");
+        QVERIFY(!rep.steps[0].savedTo.isEmpty());
+        QCOMPARE(replace(line, changed).state, QString("failed"));  // the old line is gone
+        QCOMPARE(replace(changed, line).state, QString("succeeded"));
+        QCOMPARE(read(), withEntry);
 
         QCOMPARE(run("remove", line).state, QString("succeeded"));
         QCOMPARE(read(), original);

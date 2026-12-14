@@ -3,6 +3,7 @@
 #include "build.h"
 #include "runner.h"
 
+#include <QDir>
 #include <QFile>
 
 #include <sys/param.h>
@@ -98,6 +99,14 @@ RawInputs Collector::collect()
         QFile f("/etc/fstab");
         if (f.open(QIODevice::ReadOnly))
             in.fstab = QString::fromUtf8(f.readAll());
+    }
+    if (!backupDir_.isEmpty()) {
+        const QStringList files = QDir(backupDir_).entryList({"*-gpart-backup-*.txt"}, QDir::Files, QDir::Name | QDir::Reversed);
+        for (const QString &name : files.mid(0, 200)) {
+            QFile f(backupDir_ + QLatin1Char('/') + name);
+            if (f.size() < 256 * 1024 && f.open(QIODevice::ReadOnly))
+                in.backups.push_back({name, QString::fromUtf8(f.readAll())});
+        }
     }
 
     // Only talk to ZFS when the module is already loaded: running zpool(8) as

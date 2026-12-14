@@ -6,6 +6,7 @@
 #include "partitionmap.h"
 
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -88,7 +89,7 @@ QString kindLabel(const Node &n)
     static const QHash<QString, QString> map{
         {"disk", "Disk"}, {"partition", "Partition"}, {"label", "GEOM label"}, {"geom", "GEOM provider"},
         {"pool", "ZFS pool"}, {"vdev", "ZFS vdev"}, {"dataset", "ZFS dataset"}, {"snapshot", "ZFS snapshot"},
-        {"mount", "Mounted filesystem"}, {"swap", "Active swap"}, {"fstab", "/etc/fstab entry"}};
+        {"mount", "Mounted filesystem"}, {"swap", "Active swap"}, {"fstab", "/etc/fstab entry"}, {"backup", "Saved partition table"}};
     return map.value(n.kind, n.kind);
 }
 
@@ -803,6 +804,12 @@ void MainWindow::startAction(const Action &a)
                 cb->setChecked(p.def.toBool());
                 form->addRow(cb);
                 editors << cb;
+            } else if (p.type == "choice") {
+                auto *combo = new QComboBox;
+                combo->addItems(p.choices);
+                combo->setCurrentText(p.def.toString());
+                form->addRow(p.label, combo);
+                editors << combo;
             } else {
                 QString def = p.def.toString();
                 if (def == "@timestamp")
@@ -823,6 +830,8 @@ void MainWindow::startAction(const Action &a)
         for (int i = 0; i < a.params.size(); ++i) {
             if (auto *cb = qobject_cast<QCheckBox *>(editors[i]))
                 params[a.params[i].name] = cb->isChecked();
+            else if (auto *combo = qobject_cast<QComboBox *>(editors[i]))
+                params[a.params[i].name] = combo->currentText();
             else
                 params[a.params[i].name] = static_cast<QLineEdit *>(editors[i])->text().trimmed();
         }

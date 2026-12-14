@@ -21,6 +21,8 @@ struct Step {
     // Non-empty: not a command. stormd edits /etc/fstab itself, after saving a copy:
     // {"action": "add" | "remove", "line": "<fstab line>"}
     QJsonObject edit;
+    // Non-empty: name of a file in stormd's backup directory fed to the command on stdin.
+    QString stdinBackup;
 };
 
 struct Fact {
@@ -51,8 +53,9 @@ struct Plan {
 };
 
 struct ParamSpec {
-    QString name, label, type;  // type: "string" | "bool"
+    QString name, label, type;  // type: "string" | "bool" | "choice"
     QJsonValue def;
+    QStringList choices;        // for "choice"
 };
 
 // A context-sensitive action offered on a node. When disabled, `reason`

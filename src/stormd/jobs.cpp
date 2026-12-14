@@ -18,6 +18,11 @@ static const int kMaxJobs = 200;
 
 static QString stamp(const QDateTime &t) { return t.isValid() ? t.toString(Qt::ISODateWithMs) : QString(); }
 
+QString Journal::backupDir() const
+{
+    return QFileInfo(path_).absolutePath() + "/backups";
+}
+
 bool Journal::write(QJsonObject record, QString *error)
 {
     record.insert("ts", stamp(QDateTime::currentDateTimeUtc()));
@@ -97,6 +102,7 @@ QString JobManager::submit(const Plan &plan, const QString &user, uint uid, QStr
         r.argv = s.argv;
         r.capture = s.capture;
         r.edit = s.edit;
+        r.stdinBackup = s.stdinBackup;
         j.steps << r;
     }
     // No audit trail, no execution.
@@ -193,10 +199,22 @@ void JobManager::runStep(const QString &id, int index)
         finish(*j, "failed", rec.error);
         return;
     }
+    // Input comes from /dev/null, or from one of our own backup files named
+    // by the plan. The name is a bare file name; it cannot point elsewhere.
+    QString input = QProcess::nullDevice();
+    if (!rec.stdinBackup.isEmpty()) {
+        input = journal_->backupDir() + '/' + rec.stdinBackup;
+        if (rec.stdinBackup.contains('/') || rec.stdinBackup.startsWith('.') || !QFileInfo(input).isFile()) {
+            rec.error = QStringLiteral("saved file %1 is not available").arg(rec.stdinBackup);
+            rec.finished = rec.started;
+            finish(*j, "failed", QStringLiteral("%1: %2. Nothing has been changed by this step.").arg(rec.description, rec.error));
+            return;
+        }
+    }
     auto *p = new QProcess(this);
     procs_.insert(id, p);
     p->setProcessEnvironment(cleanEnvironment());
-    p->setStandardInputFile(QProcess::nullDevice());
+    p->setStandardInputFile(input);
     connect(p, &QProcess::readyReadStandardOutput, this, [this, id, index, p] {
         if (Job *job = find(id))
             job->steps[index].out += QString::fromUtf8(p->readAllStandardOutput()).left(kMaxCapture - job->steps[index].out.size());
@@ -259,7 +277,7 @@ QString JobManager::saveBackup(const Job &job, const StepRecord &step, QString *
     QString label = step.capture;
     static const QRegularExpression unsafe(QStringLiteral("[^A-Za-z0-9._-]"));
     label.replace(unsafe, "_");
-    const QString dir = QFileInfo(journal_->path()).absolutePath() + "/backups";
+    const QString dir = journal_->backupDir();
     const QString path = QStringLiteral("%1/%2-%3-%4.txt").arg(dir,
         QDateTime::currentDateTimeUtc().toString("yyyyMMdd-HHmmss"), job.id.left(8), label);
     QDir().mkpath(dir);

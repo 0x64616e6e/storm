@@ -73,6 +73,7 @@ int main(int argc, char **argv)
             });
     }
 
+    engine.setBackupDir(journal.backupDir());
     engine.start();
     qInfo("stormd: listening on %s, journal %s", qPrintable(opts.socketPath), qPrintable(journal.path()));
     return app.exec();

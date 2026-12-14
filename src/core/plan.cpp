@@ -25,7 +25,7 @@ QJsonObject Plan::toJson() const
     for (const Fact &f : facts)
         fs.append(QJsonArray{f.label, f.value});
     for (const Step &s : steps)
-        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}, {"capture", s.capture}, {"edit", s.edit}});
+        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}, {"capture", s.capture}, {"edit", s.edit}, {"stdinBackup", s.stdinBackup}});
     QJsonObject fp;
     for (auto i = fingerprints.begin(); i != fingerprints.end(); ++i)
         fp[i.key()] = i.value();
@@ -54,7 +54,7 @@ Plan Plan::fromJson(const QJsonObject &o)
     p.warnings = toList(o["warnings"]);
     p.blockers = toList(o["blockers"]);
     for (const QJsonValue &s : o["steps"].toArray())
-        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true), s["capture"].toString(), s["edit"].toObject()});
+        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true), s["capture"].toString(), s["edit"].toObject(), s["stdinBackup"].toString()});
     p.confirmPrompt = o["confirmPrompt"].toString();
     p.confirmToken = o["confirmToken"].toString();
     p.preview = o["preview"].toString();
@@ -180,6 +180,10 @@ void describeBacking(const Topology &t, const QString &id, Plan &p)
 static QString tableObstacle(const Topology &t, const Node &n);
 static QString fstabAddObstacle(const Topology &t, const Node &n);
 static QString fstabRemoveObstacle(const Node &n);
+static QString tableCreateObstacle(const Topology &t, const Node &n);
+static QStringList backupsFor(const Topology &t, const Node &n);
+static QStringList inUseReasons(const Topology &t, const Node &n);
+static QString inUseReasonFor(const Topology &t, const Node &n) { return inUseReasons(t, n).value(0); }
 
 QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
 {
@@ -212,6 +216,19 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         if (n->attrs.value("table").isObject()) {
             const QString why = tableObstacle(t, *n);
             out.push_back({"gpart.destroy", nodeId, "Destroy partition table", why.isEmpty(), why, {}});
+            out.push_back({"gpart.backup", nodeId, "Save partition table", true, {}, {}});
+            if (n->attrs.value("table").toObject().value("state").toString() == "CORRUPT")
+                out.push_back({"gpart.recover", nodeId, "Repair partition table", true, {}, {}});
+        } else if (n->kind == "disk" || n->kind == "geom" || n->str("type") == "freebsd") {
+            const QString why = tableCreateObstacle(t, *n);
+            out.push_back({"gpart.create", nodeId, "Create partition table", why.isEmpty(), why,
+                           {{"scheme", "Scheme", "choice", "GPT", {"GPT", "MBR", "BSD"}}}});
+        }
+        const QStringList saved = backupsFor(t, *n);
+        if (!saved.isEmpty()) {
+            const QString why = inUseReasonFor(t, *n);
+            out.push_back({"gpart.restore", nodeId, "Restore saved partition table", why.isEmpty(), why,
+                           {{"backup", "Saved table (newest first)", "choice", saved.first(), saved}}});
         }
         const QStringList entries = fstabOf(t, nodeId);
         const QString content = contentOf(t, nodeId);
@@ -482,6 +499,148 @@ static void planDestroyTable(const Topology &t, const Node &n, Plan &p)
     p.steps.push_back({"Destroy the partition table", {"gpart", "destroy", "-F", n.name}, false, {}});
 }
 
+static bool hasTable(const Node &n) { return n.attrs.value("table").isObject(); }
+
+// Device name as it appears in a backup file name. Must match the label rule
+// in stormd's JobManager::saveBackup.
+static QString backupName(QString device)
+{
+    static const QRegularExpression unsafe(QStringLiteral("[^A-Za-z0-9._-]"));
+    return device.replace(unsafe, "_");
+}
+
+// Saved tables taken from a device of this name, newest first.
+static QStringList backupsFor(const Topology &t, const Node &n)
+{
+    QStringList out;
+    for (const QString &id : t.ofKind("backup"))
+        if (t.node(id)->str("device") == backupName(n.name))
+            out << t.node(id)->name;
+    std::sort(out.begin(), out.end(), std::greater<QString>());
+    return out;
+}
+
+static QString tableCreateObstacle(const Topology &t, const Node &n)
+{
+    if (hasTable(n))
+        return QStringLiteral("%1 already has a %2 partition table; destroy it first.")
+            .arg(n.name, n.attrs.value("table").toObject().value("scheme").toString());
+    return inUseReasons(t, n).value(0);
+}
+
+static void planCreateTable(const Topology &t, const Node &n, const QJsonObject &params, Plan &p)
+{
+    const QString scheme = params.value("scheme").toString().toUpper();
+    p.title = QStringLiteral("Create a %1 partition table on %2").arg(scheme.isEmpty() ? QStringLiteral("…") : scheme, n.name);
+    if (!isProvider(n)) {
+        p.blockers << "Partition tables can only be created on disks and GEOM providers.";
+        return;
+    }
+    if (hasTable(n)) {
+        p.blockers << tableCreateObstacle(t, n);
+        return;
+    }
+    if (scheme != "GPT" && scheme != "MBR" && scheme != "BSD") {
+        p.blockers << "Choose GPT, MBR or BSD.";
+        return;
+    }
+    guardDestructive(t, n, p);
+    const qint64 sectors = n.num("size") / qMax<qint64>(n.num("sectorsize"), 1);
+    if (scheme != "GPT" && sectors > 0xFFFFFFFFLL)
+        p.blockers << QStringLiteral("%1 cannot address a device of %2; use GPT.").arg(scheme, humanSize(n.num("size")));
+    if (scheme == "MBR")
+        p.warnings << "MBR is a legacy scheme: four primary partitions and at most 2 TiB. Use GPT unless something requires MBR.";
+    if (scheme == "BSD" && n.kind != "partition")
+        p.warnings << "BSD disklabels are normally created inside an MBR slice, not on a whole disk.";
+    if (!p.blockers.isEmpty())
+        return;
+    const QString content = contentOf(t, n.id);
+    if (!content.isEmpty())
+        p.changes << QStringLiteral("Overwrite the start of the %1 data on %2, which makes it unusable").arg(content, n.name);
+    p.changes << QStringLiteral("Write an empty %1 partition table to %2").arg(scheme, n.name);
+    p.changes << "The device has no partitions afterwards, and nothing is formatted";
+    p.steps.push_back({"Create the partition table", {"gpart", "create", "-s", scheme.toLower(), n.name}, false});
+}
+
+static void planBackupTable(const Node &n, Plan &p)
+{
+    p.title = QStringLiteral("Save the partition table of %1").arg(n.name);
+    if (!hasTable(n)) {
+        p.blockers << "There is no partition table on this device.";
+        return;
+    }
+    p.facts.push_back({"Partition table", n.attrs.value("table").toObject().value("scheme").toString()});
+    p.changes << "Nothing on the device is changed";
+    p.changes << "A copy of the partition table is saved in stormd's backup directory, readable by root only";
+    p.steps.push_back({"Save the current partition table", {"gpart", "backup", n.name}, true, "gpart-backup-" + n.name});
+}
+
+static void planRestoreTable(const Topology &t, const Node &n, const QJsonObject &params, Plan &p)
+{
+    const QString file = params.value("backup").toString();
+    p.title = QStringLiteral("Restore a saved partition table onto %1").arg(n.name);
+    const Node *b = t.node("backup:" + file);
+    if (!isProvider(n) || !b || b->str("device") != backupName(n.name)) {
+        p.blockers << QStringLiteral("There is no saved partition table with that name taken from a device called %1.").arg(n.name);
+        return;
+    }
+    guardDestructive(t, n, p);
+
+    // gpart backup format: "<SCHEME> <entries>" then "<index> <type> <start> <size> [label] [attributes]".
+    const QStringList rows = b->str("contents").split('\n', Qt::SkipEmptyParts);
+    static const QRegularExpression space(QStringLiteral("\\s+"));
+    qint64 needed = 0;
+    bool wellFormed = rows.size() >= 1 && rows[0].split(space, Qt::SkipEmptyParts).size() == 2;
+    for (int i = 1; i < rows.size() && wellFormed; ++i) {
+        const QStringList f = rows[i].split(space, Qt::SkipEmptyParts);
+        bool a = false, c = false;
+        const qint64 start = f.value(2).toLongLong(&a), size = f.value(3).toLongLong(&c);
+        wellFormed = f.size() >= 4 && a && c && start >= 0 && size > 0;
+        needed = qMax(needed, start + size);
+    }
+    const qint64 sectors = n.num("size") / qMax<qint64>(n.num("sectorsize"), 1);
+    if (!wellFormed)
+        p.blockers << "The saved file is not a valid gpart backup.";
+    else if (needed > sectors)
+        p.blockers << QStringLiteral("The saved table needs %1 sectors but %2 has %3; it was taken from a different, larger device.")
+                          .arg(needed).arg(n.name).arg(sectors);
+    p.facts.push_back({"Saved table", QStringLiteral("%1, %2 partition(s), saved %3").arg(b->str("scheme")).arg(qMax(rows.size() - 1, 0)).arg(b->str("taken"))});
+    for (const QString &a : t.above(n.id))
+        if (t.node(a)->kind == "partition")
+            p.affected << t.node(a)->name;
+    p.warnings << "A device name is not an identity: make sure this is the same physical device the table was saved from.";
+    if (!p.blockers.isEmpty())
+        return;
+    p.preview = QStringLiteral("Partition table to be written to %1\n%2").arg(n.name, b->str("contents").trimmed());
+    if (hasTable(n)) {
+        p.changes << QStringLiteral("Replace the current partition table on %1 (%2 partitions) with the saved one").arg(n.name).arg(p.affected.size());
+        p.changes << "The current table is saved by stormd first; if that fails, nothing is changed";
+        p.steps.push_back({"Save the current partition table", {"gpart", "backup", n.name}, true, "gpart-backup-" + n.name});
+    } else {
+        p.changes << QStringLiteral("Write the saved partition table to %1").arg(n.name);
+    }
+    p.changes << "Only the table is written. Partitions are usable again only if their data is still where the table says it is";
+    p.steps.push_back({"Write the saved partition table", {"gpart", "restore", "-F", "-l", n.name}, false, {}, {}, file});
+}
+
+static void planRecoverTable(const Node &n, Plan &p)
+{
+    p.title = QStringLiteral("Repair the partition table on %1").arg(n.name);
+    p.danger = Danger::Caution;
+    const QString state = n.attrs.value("table").toObject().value("state").toString();
+    if (!hasTable(n) || state != "CORRUPT") {
+        p.blockers << (hasTable(n) ? QStringLiteral("The partition table is not reported as corrupt (state: %1).").arg(state)
+                                   : QStringLiteral("There is no partition table on this device."));
+        return;
+    }
+    p.facts.push_back({"Partition table", QStringLiteral("%1, state %2").arg(n.attrs.value("table").toObject().value("scheme").toString(), state)});
+    p.changes << "Rebuild the damaged copy of the partition table from the intact one";
+    p.changes << "Partition entries and the data inside them are not changed";
+    p.warnings << "A table usually becomes corrupt because the device changed size or something overwrote its start or end. "
+                  "If you do not know why, find out before repairing.";
+    p.steps.push_back({"Repair the partition table", {"gpart", "recover", n.name}, false});
+}
+
 // ---- /etc/fstab ------------------------------------------------------------
 
 // The device path to write into fstab: a label that survives disks being
@@ -664,6 +823,10 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "zfs.snapshot") planSnapshot(t, *n, params, p);
     else if (op == "zpool.scrub") planScrub(*n, p);
     else if (op == "gpart.destroy") planDestroyTable(t, *n, p);
+    else if (op == "gpart.create") planCreateTable(t, *n, params, p);
+    else if (op == "gpart.backup") planBackupTable(*n, p);
+    else if (op == "gpart.restore") planRestoreTable(t, *n, params, p);
+    else if (op == "gpart.recover") planRecoverTable(*n, p);
     else if (op == "fstab.add") planFstabAdd(t, *n, params, ctx, p);
     else if (op == "fstab.remove") planFstabRemove(*n, p);
     else {
@@ -693,6 +856,8 @@ QString validatePlan(const Plan &reviewed, const Topology &fresh, const PlanCont
             return QStringLiteral("%1 changed after the plan was reviewed. Review a new plan.").arg(i.key());
     if (now.fingerprints.size() != reviewed.fingerprints.size())
         return "The storage stack under the target changed after the plan was reviewed.";
+    if (now.preview != reviewed.preview)
+        return "The exact change to be written is different from the one that was reviewed.";
     if (now.confirmToken != reviewed.confirmToken)
         return "The device identity changed after the plan was reviewed.";
     if (now.affected != reviewed.affected)
@@ -700,7 +865,8 @@ QString validatePlan(const Plan &reviewed, const Topology &fresh, const PlanCont
     if (now.steps.size() != reviewed.steps.size())
         return "The required commands changed after the plan was reviewed.";
     for (int i = 0; i < now.steps.size(); ++i)
-        if (now.steps[i].argv != reviewed.steps[i].argv || now.steps[i].edit != reviewed.steps[i].edit)
+        if (now.steps[i].argv != reviewed.steps[i].argv || now.steps[i].edit != reviewed.steps[i].edit
+            || now.steps[i].stdinBackup != reviewed.steps[i].stdinBackup)
             return "The required commands changed after the plan was reviewed.";
     return {};
 }

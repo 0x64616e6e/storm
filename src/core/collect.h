@@ -18,7 +18,7 @@ public:
 private:
     struct Cached {
         QString key;
-        QString fstyp;
+        QString fstyp, dumpe2fs;
     };
     QHash<QString, Cached> fstypCache_;
     QHash<QString, QJsonObject> healthCache_;

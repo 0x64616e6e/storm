@@ -27,6 +27,7 @@ struct StepRecord {
     int exitCode = -1;
     QString out, err, error;
     QString stdinBackup;       // backup file fed to the command on stdin
+    QVector<int> okExits;      // non-zero exit statuses that still count as success
     QString capture, savedTo;  // stdout saved as a backup file
     QJsonObject edit;          // file edit done by stormd instead of a command
     QDateTime started, finished;

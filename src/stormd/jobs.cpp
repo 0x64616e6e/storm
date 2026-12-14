@@ -103,6 +103,7 @@ QString JobManager::submit(const Plan &plan, const QString &user, uint uid, QStr
         r.capture = s.capture;
         r.edit = s.edit;
         r.stdinBackup = s.stdinBackup;
+        r.okExits = s.okExits;
         j.steps << r;
     }
     // No audit trail, no execution.
@@ -239,9 +240,10 @@ void JobManager::runStep(const QString &id, int index)
         r.ran = true;
         const bool crashed = p->exitStatus() != QProcess::NormalExit;
         r.exitCode = crashed ? -1 : p->exitCode();
-        if (job->cancelRequested && (crashed || r.exitCode != 0)) {
+        const bool bad = crashed || (r.exitCode != 0 && !r.okExits.contains(r.exitCode));
+        if (job->cancelRequested && bad) {
             finish(*job, "cancelled", "Cancelled while running: " + r.description);
-        } else if (crashed || r.exitCode != 0) {
+        } else if (bad) {
             r.error = crashed ? QStringLiteral("terminated by a signal") : QStringLiteral("exit status %1").arg(r.exitCode);
             finish(*job, "failed", QStringLiteral("%1: %2").arg(r.description, r.err.trimmed().isEmpty() ? r.error : r.err.trimmed()));
         } else if (job->cancelRequested) {

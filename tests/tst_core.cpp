@@ -2,6 +2,7 @@
 // inputs, layout, warnings, planning, validation, and the job runner (which
 // only ever runs /bin/echo, /usr/bin/false and /bin/sleep here).
 #include "core/build.h"
+#include "core/ext.h"
 #include "core/fstab.h"
 #include "core/layout.h"
 #include "core/plan.h"
@@ -654,6 +655,171 @@ private slots:
         const Plan missing = makePlan(bt, "format.msdosfs", "partition:ada1p2", {}, ctx());
         QVERIFY(!missing.executable());
         QVERIFY2(missing.blockers.join(' ').contains("Missing: newfs_msdos. pkg install example"), qPrintable(missing.blockers.join(' ')));
+    }
+
+    // ---- ext2/3/4 ----
+    // Feature lines below are real `dumpe2fs -h` output from e2fsprogs 1.47.4.
+
+    void extCompatibilityFollowsTheKernelsFeatureLists()
+    {
+        auto verdict = [](const QString &features, const QString &state = "clean") {
+            return extCompatibility(features.split(' ', Qt::SkipEmptyParts), state);
+        };
+        const QString ext2 = "ext_attr resize_inode dir_index filetype sparse_super large_file";
+        const QString ext4 = "has_journal ext_attr resize_inode dir_index orphan_file filetype extent 64bit flex_bg "
+                             "metadata_csum_seed sparse_super large_file huge_file dir_nlink extra_isize metadata_csum";
+        QCOMPARE(verdict(ext2).native, QString("read-write"));
+        QCOMPARE(verdict(ext4).native, QString("read-write"));  // mke2fs defaults today; the journal is simply ignored
+
+        // Read-only-compatible features the driver lacks: mountable, but not for writing.
+        ExtVerdict v = verdict(ext4 + " quota project");
+        QCOMPARE(v.native, QString("read-only"));
+        QVERIFY(v.reason.contains("quota, project"));
+        // Incompatible features: no mount at all, and only those are named.
+        v = verdict(ext4 + " large_dir inline_data encrypt casefold quota bigalloc verity");
+        QCOMPARE(v.native, QString("none"));
+        QVERIFY2(v.reason.contains("large_dir, inline_data, encrypt, casefold") && !v.reason.contains("quota"), qPrintable(v.reason));
+        v = verdict(ext4 + " needs_recovery");
+        QCOMPARE(v.native, QString("none"));
+        QVERIFY(v.reason.contains("not unmounted cleanly"));
+        QCOMPARE(verdict(ext4, "not clean").native, QString("read-only"));
+
+        // Features newer than this table are assumed to break the mount, never assumed harmless.
+        QCOMPARE(verdict(ext2 + " shiny_new_thing").native, QString("none"));
+        QCOMPARE(verdict(ext2 + " FEATURE_I31").native, QString("none"));
+        QCOMPARE(verdict(ext2 + " FEATURE_R20").native, QString("read-only"));
+        QCOMPARE(verdict(ext2 + " FEATURE_C9").native, QString("read-write"));
+
+        // What STORM asks mke2fs for is always read-write mountable.
+        for (const char *version : {"ext2", "ext3", "ext4"}) {
+            QStringList f = extCreateFeatures(version).split(',');
+            QCOMPARE(f.takeFirst(), QString("none"));
+            QCOMPARE(extCompatibility(f, "clean").native, QString("read-write"));
+        }
+        QVERIFY(extCreateFeatures("ext4").contains("extent") && !extCreateFeatures("ext3").contains("extent"));
+        QVERIFY(extCreateFeatures("ext5").isEmpty());
+
+        const QJsonObject sb = parseDumpe2fs(
+            "Filesystem volume name:   <none>\nLast mounted on:          <not available>\n"
+            "Filesystem UUID:          0add1c19-df5d-4315-9c90-1dbaa105cf86\nFilesystem magic number:  0xEF53\n"
+            "Filesystem features:      has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file\n"
+            "Filesystem flags:         signed_directory_hash \nFilesystem state:         clean\n");
+        QCOMPARE(sb["state"].toString(), QString("clean"));
+        QVERIFY(sb["features"].toString().startsWith("has_journal ext_attr"));
+        QVERIFY(!sb.contains("label"));
+        QVERIFY(parseDumpe2fs("dumpe2fs: No such file or directory while trying to open /nonexistent\n").isEmpty());
+    }
+
+    void extFilesystemsInPlans()
+    {
+        const QString good = "Filesystem features:      has_journal ext_attr dir_index filetype extent 64bit flex_bg sparse_super large_file\nFilesystem state:         clean\n";
+        auto with = [&](const QString &dump, bool mounted = false) {
+            RawInputs in = inputs();
+            in.fstyp.insert("ada1p2", "ext2fs");
+            if (!dump.isEmpty())
+                in.dumpe2fs.insert("ada1p2", dump);
+            if (mounted)
+                in.mounts.push_back({"/dev/ada1p2", "/mnt", "ext2fs", {"rw"}, 1, 1, 0});
+            return buildTopology(in);
+        };
+        auto mountWhy = [&](const Topology &t, bool readOnly) {
+            const Plan p = makePlan(t, "mount", "partition:ada1p2", {{"mountpoint", "/mnt"}, {"readonly", readOnly}}, ctx());
+            return p.executable() ? QString("ok") : p.blockers.join(' ');
+        };
+        Topology t = with(good);
+        QCOMPARE(t.node("partition:ada1p2")->str("ext.native"), QString("read-write"));
+        QCOMPARE(mountWhy(t, false), QString("ok"));
+        QVERIFY(!makePlan(t, "mount", "partition:ada1p2", {{"mountpoint", "/mnt"}}, ctx()).warnings.filter("journal").isEmpty());
+
+        Topology ro = with(QString(good).replace("large_file", "large_file quota"));
+        QVERIFY(mountWhy(ro, false).contains("Mount it read-only instead"));
+        QCOMPARE(mountWhy(ro, true), QString("ok"));
+        QVERIFY(makePlan(ro, "fstab.add", "partition:ada1p2", {{"mountpoint", "/mnt"}, {"options", "rw"}}, ctx()).blockers.join(' ').contains("read-only"));
+        QVERIFY(makePlan(ro, "fstab.add", "partition:ada1p2", {{"mountpoint", "/mnt"}, {"options", "ro"}}, ctx()).executable());
+
+        Topology none = with(QString(good).replace("large_file", "large_file encrypt"));
+        QVERIFY(mountWhy(none, false).contains("encrypt"));
+        QVERIFY(mountWhy(none, true).contains("encrypt"));
+
+        // Without e2fsprogs the flags are unknown, and the plan says so instead of guessing.
+        Topology unknown = with({});
+        QVERIFY(unknown.node("partition:ada1p2")->str("ext.native").isEmpty());
+        QVERIFY(!makePlan(unknown, "mount", "partition:ada1p2", {{"mountpoint", "/mnt"}}, ctx()).warnings.filter("could not read").isEmpty());
+
+        // Check, repair, resize.
+        Plan p = makePlan(t, "ext.check", "partition:ada1p2", {}, ctx());
+        QVERIFY(p.executable());
+        QCOMPARE(p.steps[0].argv, QStringList({"e2fsck", "-f", "-n", "/dev/ada1p2"}));
+        QVERIFY(p.steps[0].okExits.isEmpty());
+        QCOMPARE(p.danger, Danger::Routine);
+        p = makePlan(t, "ext.check", "partition:ada1p2", {{"mode", "repair safely"}}, ctx());
+        QCOMPARE(p.steps[0].argv, QStringList({"e2fsck", "-f", "-p", "/dev/ada1p2"}));
+        QCOMPARE(p.steps[0].okExits, (QVector<int>{1, 2}));  // "errors were corrected" is success
+        QCOMPARE(Plan::fromJson(p.toJson()).steps[0].okExits, (QVector<int>{1, 2}));
+        p = makePlan(t, "ext.check", "partition:ada1p2", {{"mode", "repair everything"}}, ctx());
+        QCOMPARE(p.steps[0].argv, QStringList({"e2fsck", "-f", "-y", "/dev/ada1p2"}));
+        QCOMPARE(p.danger, Danger::Destructive);
+        QCOMPARE(p.confirmToken, QString("ada1"));
+        QVERIFY(!makePlan(t, "ext.check", "partition:ada1p2", {{"mode", "-y"}}, ctx()).executable());
+        QVERIFY(!makePlan(t, "ext.check", "partition:da0s1", {}, ctx()).executable());  // FAT, not ext
+        QVERIFY(makePlan(with(good, true), "ext.check", "partition:ada1p2", {}, ctx()).blockers.join(' ').contains("Unmount /mnt first"));
+
+        p = makePlan(t, "ext.resize", "partition:ada1p2", {}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QCOMPARE(p.steps[0].argv, QStringList({"e2fsck", "-f", "-p", "/dev/ada1p2"}));
+        QCOMPARE(p.steps[1].argv, QStringList({"resize2fs", "/dev/ada1p2"}));
+        QCOMPARE(makePlan(t, "ext.resize", "partition:ada1p2", {{"size", "1G"}}, ctx()).steps[1].argv, QStringList({"resize2fs", "/dev/ada1p2", "1048576K"}));
+        QVERIFY(makePlan(t, "ext.resize", "partition:ada1p2", {{"size", "50G"}}, ctx()).blockers.join(' ').contains("Grow the partition first"));
+
+        // Creating: a fixed feature list, so the result does not depend on mke2fs.conf.
+        const Topology base = buildTopology(inputs());
+        p = makePlan(base, "format.ext", "partition:da0s1", {{"label", "data"}, {"mountpoint", "/media/stick"}, {"fstab", true}}, ctx());
+        QVERIFY2(p.executable(), qPrintable(p.blockers.join(' ')));
+        QVERIFY(p.title.contains("as ext4"));
+        QCOMPARE(p.steps[0].argv, QStringList({"mke2fs", "-q", "-F", "-t", "ext4", "-O", extCreateFeatures("ext4"), "-L", "data", "/dev/da0s1"}));
+        QCOMPARE(p.steps[1].argv, QStringList({"mount", "-t", "ext2fs", "/dev/da0s1", "/media/stick"}));
+        QVERIFY(p.steps[2].edit["line"].toString().startsWith("/dev/ext2fs/data\t/media/stick\text2fs\t"));
+        p = makePlan(base, "format.ext", "partition:da0s1", {{"version", "ext2"}, {"compatible", false}}, ctx());
+        QCOMPARE(p.steps[0].argv, QStringList({"mke2fs", "-q", "-F", "-t", "ext2", "/dev/da0s1"}));
+        QVERIFY(!p.warnings.filter("mke2fs's own defaults").isEmpty());
+        QVERIFY(!makePlan(base, "format.ext", "partition:da0s1", {{"version", "ext5"}}, ctx()).executable());
+        QVERIFY(!makePlan(base, "format.ext", "partition:da0s1", {{"label", "seventeen-chars-x"}}, ctx()).executable());
+
+        // e2fsprogs not installed: every ext tool action is disabled with the install hint.
+        RawInputs bare = inputs();
+        bare.fstyp.insert("ada1p2", "ext2fs");
+        bare.capabilities = {QJsonObject{{"id", "fs.ext.tools"}, {"available", false}, {"detail", "Missing: mke2fs, e2fsck, resize2fs."}, {"hint", "pkg install e2fsprogs-core"}}};
+        int disabled = 0;
+        for (const Action &a : actionsFor(buildTopology(bare), "partition:ada1p2"))
+            if (a.op == "ext.check" || a.op == "ext.resize" || a.op == "format.ext") {
+                QVERIFY2(!a.enabled && a.reason.contains("pkg install e2fsprogs-core"), qPrintable(a.op));
+                ++disabled;
+            }
+        QCOMPARE(disabled, 3);
+    }
+
+    void acceptedExitCodes()
+    {
+        QTemporaryDir dir;
+        Journal journal(dir.filePath("audit.jsonl"));
+        JobManager jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
+                        [](const Plan &, const Topology &) { return QString(); }, &journal);
+        auto run = [&](int exitCode) {
+            Plan p;
+            p.title = "t";
+            p.steps = {{"Repair", {"sh", "-c", QStringLiteral("exit %1").arg(exitCode)}, false, {}, {}, {}, {1, 2}}, {"Next", {"echo", "next"}, true}};
+            QString err;
+            const QString id = jobs.submit(p, "u", 1, &err);
+            [&] { QTRY_VERIFY(jobs.job(id)->done()); }();
+            return *jobs.job(id);
+        };
+        Job j = run(1);
+        QCOMPARE(j.state, QString("succeeded"));
+        QCOMPARE(j.steps[0].exitCode, 1);  // recorded as it happened
+        QVERIFY(j.steps[1].ran);
+        j = run(4);
+        QCOMPARE(j.state, QString("failed"));
+        QVERIFY(!j.steps[1].ran);
     }
 
     void swapOnAndOff()

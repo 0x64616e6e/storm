@@ -1,5 +1,6 @@
 #include "build.h"
 
+#include "ext.h"
 #include "fstab.h"
 
 #include <QDateTime>
@@ -550,6 +551,16 @@ struct Builder {
             const QString probed = in.fstyp.value(n.name);
             if (!probed.isEmpty())
                 mark(n.id, probed == "zfs" ? "zfs-member" : probed, "fstyp");
+            // For ext filesystems, record whether the native driver can mount this particular one.
+            const QJsonObject sb = parseDumpe2fs(in.dumpe2fs.value(n.name));
+            if (!sb.isEmpty()) {
+                const ExtVerdict v = extCompatibility(sb.value("features").toString().split(QLatin1Char(' '), Qt::SkipEmptyParts), sb.value("state").toString());
+                t.setAttr(n.id, "ext.features", sb.value("features"));
+                t.setAttr(n.id, "ext.state", sb.value("state"));
+                t.setAttr(n.id, "ext.native", v.native);
+                if (!v.reason.isEmpty())
+                    t.setAttr(n.id, "ext.reason", v.reason);
+            }
         }
         for (const Node &n : QVector<Node>(t.nodes())) {
             const QString fs = typeFs.value(n.str("type"));

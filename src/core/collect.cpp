@@ -155,10 +155,17 @@ RawInputs Collector::collect()
                 Cached &slot = fstypCache_[p.name];
                 if (slot.key != key) {
                     const RunResult r = runCommand({"fstyp", QString::fromLocal8Bit(dev)}, 5000);
-                    slot = {key, r.ok() ? QString::fromUtf8(r.out).trimmed() : QString()};
+                    slot = {key, r.ok() ? QString::fromUtf8(r.out).trimmed() : QString(), {}};
+                    if (slot.fstyp == "ext2fs" && !resolveTool("dumpe2fs").isEmpty()) {
+                        const RunResult d = runCommand({"dumpe2fs", "-h", QString::fromLocal8Bit(dev)}, 10000);
+                        if (d.ok())
+                            slot.dumpe2fs = QString::fromUtf8(d.out);
+                    }
                 }
                 if (!slot.fstyp.isEmpty())
                     in.fstyp.insert(p.name, slot.fstyp);
+                if (!slot.dumpe2fs.isEmpty())
+                    in.dumpe2fs.insert(p.name, slot.dumpe2fs);
             }
         }
     }

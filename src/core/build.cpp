@@ -99,6 +99,55 @@ QVector<GeomClass> parseGeomXml(const QString &xml, QString *error)
     return classes;
 }
 
+// ---- zpool import ----------------------------------------------------------
+
+QVector<QJsonObject> parseZpoolImport(const QString &text)
+{
+    //    pool: tank
+    //      id: 15451357997522795478
+    //   state: ONLINE
+    //  status: The pool was last accessed by another system.
+    //  action: The pool can be imported using its name or numeric identifier and
+    //         the '-f' flag.
+    //  config:
+    //
+    //         tank        ONLINE
+    //           ada1      ONLINE
+    static const QRegularExpression field(QStringLiteral("^\\s*(pool|id|state|status|action|see|comment|config):\\s*(.*)$"));
+    QVector<QJsonObject> pools;
+    QString key;
+    auto append = [&](const QString &k, const QString &more) {
+        if (pools.isEmpty() || more.isEmpty())
+            return;
+        QJsonObject &o = pools.last();
+        const QString name = k == "id" ? QStringLiteral("guid") : k;
+        if (k == "config")
+            o[name] = o[name].toString() + more + '\n';
+        else
+            o[name] = (o[name].toString() + ' ' + more.trimmed()).trimmed();
+    };
+    for (const QString &line : text.split('\n')) {
+        const auto m = field.match(line);
+        if (m.hasMatch() && key != "config") {
+            key = m.captured(1);
+            if (key == "pool")
+                pools.push_back(QJsonObject());
+            append(key, m.captured(2));
+        } else if (m.hasMatch() && m.captured(1) == "pool") {
+            key = "pool";  // the next pool's block ends the previous config
+            pools.push_back(QJsonObject());
+            append(key, m.captured(2));
+        } else if (!key.isEmpty()) {
+            append(key, key == "config" ? line : line.trimmed());
+        }
+    }
+    QVector<QJsonObject> valid;
+    for (const QJsonObject &o : pools)
+        if (!o.value("pool").toString().isEmpty() && !o.value("guid").toString().isEmpty())
+            valid << o;
+    return valid;
+}
+
 // ---- CAM -------------------------------------------------------------------
 
 static QString simTransport(QString sim)
@@ -509,6 +558,12 @@ struct Builder {
             for (const char *k : {"logs", "l2cache", "spares", "special", "dedup"})
                 vdevs(name, st[k].toObject(), id, k);
         }
+        // Pools found on attached devices that are not imported, including destroyed ones.
+        for (int destroyed = 0; destroyed < 2; ++destroyed)
+            for (QJsonObject o : parseZpoolImport(destroyed ? in.zpoolImportDestroyed : in.zpoolImport)) {
+                o["destroyed"] = destroyed == 1;
+                t.add("importable", o.value("guid").toString(), o);
+            }
         struct Row { QString id, name, origin; bool snap; };
         QVector<Row> rows;
         for (const QString &line : in.zfsList.split('\n', Qt::SkipEmptyParts)) {

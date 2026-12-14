@@ -89,6 +89,7 @@ void Collector::dropCaches()
     fstypCache_.clear();
     healthCache_.clear();
     healthAt_ = {};
+    importAt_ = {};
 }
 
 RawInputs Collector::collect()
@@ -125,6 +126,18 @@ RawInputs Collector::collect()
         in.zpoolList = QString::fromUtf8(list.out);
         in.zpoolStatusJson = status.out;
         in.zfsList = QString::fromUtf8(sets.out);
+        // Pools that exist on attached devices but are not imported. Finding them means reading
+        // labels off every device, so it needs root and is not repeated on every refresh.
+        if (in.privileged) {
+            const QDateTime now = QDateTime::currentDateTimeUtc();
+            if (!importAt_.isValid() || importAt_.secsTo(now) > 300) {
+                importable_ = QString::fromUtf8(runCommand({"zpool", "import"}, 60000).out);
+                importableDestroyed_ = QString::fromUtf8(runCommand({"zpool", "import", "-D"}, 60000).out);
+                importAt_ = now;
+            }
+            in.zpoolImport = importable_;
+            in.zpoolImportDestroyed = importableDestroyed_;
+        }
         for (const RunResult *r : {&list, &status, &sets})
             if (!r->ok())
                 in.errors << QStringLiteral("ZFS query failed: %1").arg(

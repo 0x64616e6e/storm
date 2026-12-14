@@ -14,6 +14,7 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QPushButton>
 #include <QSet>
 #include <QSortFilterProxyModel>
@@ -79,6 +80,8 @@ QString displayName(const Topology &t, const Node &n)
     if (n.kind == "vdev")
         return QStringLiteral("%1  (%2%3)").arg(n.str("label"), n.str("type"),
                                                n.str("class") == "normal" ? QString() : ", " + n.str("class"));
+    if (n.kind == "importable")
+        return QStringLiteral("%1 — %2, not imported%3").arg(n.str("pool"), n.str("state"), n.attrs.value("destroyed").toBool() ? " (destroyed)" : "");
     if (n.kind == "dataset")
         return n.name.section('/', -1);
     return n.name;
@@ -89,7 +92,8 @@ QString kindLabel(const Node &n)
     static const QHash<QString, QString> map{
         {"disk", "Disk"}, {"partition", "Partition"}, {"label", "GEOM label"}, {"geom", "GEOM provider"},
         {"pool", "ZFS pool"}, {"vdev", "ZFS vdev"}, {"dataset", "ZFS dataset"}, {"snapshot", "ZFS snapshot"},
-        {"mount", "Mounted filesystem"}, {"swap", "Active swap"}, {"fstab", "/etc/fstab entry"}, {"backup", "Saved partition table"}};
+        {"mount", "Mounted filesystem"}, {"swap", "Active swap"}, {"fstab", "/etc/fstab entry"}, {"backup", "Saved partition table"},
+        {"importable", "ZFS pool available for import"}};
     return map.value(n.kind, n.kind);
 }
 
@@ -482,6 +486,8 @@ void MainWindow::rebuildTree()
         addVdevs(vd, p);
         addDatasets(pool, p);
     }
+    for (const QString &p : t.ofKind("importable"))
+        zfs->appendRow(makeItem(p));
     QStandardItem *mounts = section("Mounted filesystems", "section:mounts");
     for (const QString &m : t.ofKind("mount")) {
         QStandardItem *item = makeItem(m);
@@ -578,7 +584,7 @@ void MainWindow::showNode()
         showOperations("overview:");
         return;
     }
-    title_->setText(QStringLiteral("%1 — %2").arg(kindLabel(*n), n->kind == "vdev" ? n->str("label") : n->name));
+    title_->setText(QStringLiteral("%1 — %2").arg(kindLabel(*n), n->kind == "vdev" ? n->str("label") : n->kind == "importable" ? n->str("pool") : n->name));
     QStringList sub;
     if (n->num("size") > 0) sub << humanSize(n->num("size"));
     for (const char *k : {"descr", "transport", "type", "fstype"})
@@ -873,6 +879,20 @@ void MainWindow::startAction(const Action &a, const QJsonObject &preset)
                 cb->setChecked(p.def.toBool());
                 form->addRow(cb);
                 editors << cb;
+            } else if (p.type == "multi") {
+                // Several of the choices, each with a tick box; the value is the list of ticked ones.
+                auto *list = new QListWidget;
+                QStringList ticked;
+                for (const QJsonValue &v : p.def.toArray())
+                    ticked << v.toString();
+                for (const QString &choice : p.choices) {
+                    auto *item = new QListWidgetItem(choice, list);
+                    item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+                    item->setCheckState(ticked.contains(choice) ? Qt::Checked : Qt::Unchecked);
+                }
+                list->setMinimumSize(520, 160);
+                form->addRow(p.label, list);
+                editors << list;
             } else if (p.type == "choice") {
                 auto *combo = new QComboBox;
                 combo->addItems(p.choices);
@@ -901,6 +921,13 @@ void MainWindow::startAction(const Action &a, const QJsonObject &preset)
                 params[a.params[i].name] = cb->isChecked();
             else if (auto *combo = qobject_cast<QComboBox *>(editors[i]))
                 params[a.params[i].name] = combo->currentText();
+            else if (auto *list = qobject_cast<QListWidget *>(editors[i])) {
+                QJsonArray ticked;
+                for (int row = 0; row < list->count(); ++row)
+                    if (list->item(row)->checkState() == Qt::Checked)
+                        ticked.append(list->item(row)->text());
+                params[a.params[i].name] = ticked;
+            }
             else
                 params[a.params[i].name] = static_cast<QLineEdit *>(editors[i])->text().trimmed();
         }

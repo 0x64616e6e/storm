@@ -93,6 +93,14 @@ void formatActions(const Topology &t, const Node &n, QVector<Action> &out);
 
 inline QString inUseReasonFor(const Topology &t, const Node &n) { return inUseReasons(t, n).value(0); }
 
+// plan_zpool.cpp
+void planPoolExport(const Topology &t, const Node &pool, const PlanContext &ctx, Plan &p);
+void planPoolDestroy(const Topology &t, const Node &pool, const PlanContext &ctx, Plan &p);
+void planPoolRename(const Topology &t, const Node &pool, const QJsonObject &params, const PlanContext &ctx, Plan &p);
+void planPoolImport(const Topology &t, const Node &n, const QJsonObject &params, const PlanContext &ctx, Plan &p);
+void planPoolCreate(const Topology &t, const QJsonObject &params, Plan &p);
+void poolActions(const Topology &t, const QString &nodeId, QVector<Action> &out);
+
 // plan_boot.cpp
 void planBootcode(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
 void planPartitionAttribute(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);

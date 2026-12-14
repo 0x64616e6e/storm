@@ -49,7 +49,7 @@ then limited and commands fail with permission errors):
 | `src/core/collect.*` | Reads those raw inputs from the running system |
 | `src/core/layout.*` | Partition layout with free space, alignment, topology warnings |
 | `src/core/plan.*` | Plan format, action list, dispatch, revalidation |
-| `src/core/plan_*.cpp` | The operations, one file per area: mount and fstab, ZFS, partitions, filesystems, maintenance, TRIM, devices, boot, ZFS pools, their devices and upkeep, datasets, properties and snapshots, GEOM labels |
+| `src/core/plan_*.cpp` | The operations, one file per area: mount and fstab, ZFS, partitions, filesystems, maintenance, TRIM, devices, boot, ZFS pools, their devices and upkeep, datasets, properties and snapshots, GEOM labels, GELI |
 | `src/core/ext.*` | Which ext2/3/4 feature flags FreeBSD's driver accepts, from the kernel source |
 | `src/core/holders.*` | What is using a mounted filesystem: processes, memory disks, jails, NFS exports |
 | `src/core/fstab.*` | `/etc/fstab` as an editable document that preserves untouched lines |
@@ -72,6 +72,9 @@ then limited and commands fail with permission errors):
   run one after another.
 - Commands are argument vectors run with a fixed tool search path and a clean
   environment. There is no shell.
+- Secrets such as passphrases are asked for when a plan is executed, written to
+  the command on standard input, and kept nowhere: not in the plan, the job
+  record or the audit journal, and scrubbed from captured output.
 - A job is not accepted unless its submission can be written to the audit
   journal (`/var/log/storm/audit.jsonl`), which records user, arguments, exit
   status, output and timestamps.
@@ -98,6 +101,7 @@ Operations:
   resize ext; grow and tune UFS; change labels.
 - **Swap:** on and off.
 - **GEOM labels:** give a device a glabel label, rename it, remove it.
+- **GELI encryption:** set up a device, unlock and lock it, destroy its keys.
 - **TRIM:** discard a whole provider, a free region of a partition table, or
   the free space inside UFS.
 - **Devices:** look for new ones, re-read size, spin down and up, eject.
@@ -116,7 +120,7 @@ Operations:
 The GUI can cancel jobs and browse the audit history.
 
 Not implemented yet: encrypted ZFS
-datasets, GELI and
+datasets, changing a GELI passphrase and unlocking at boot,
 the GEOM RAID classes, whole-device sanitize, UEFI loader management and
 write-cache control.
 

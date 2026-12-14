@@ -36,7 +36,10 @@ QJsonObject Plan::toJson() const
     for (const Fact &f : facts)
         fs.append(QJsonArray{f.label, f.value});
     for (const Step &s : steps)
-        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}, {"capture", s.capture}, {"edit", s.edit}, {"stdinBackup", s.stdinBackup}, {"okExits", exits(s.okExits)}});
+        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}, {"capture", s.capture}, {"edit", s.edit}, {"stdinBackup", s.stdinBackup}, {"okExits", exits(s.okExits)}, {"stdinSecret", s.stdinSecret}});
+    QJsonArray sec;
+    for (const SecretPrompt &s : secrets)
+        sec.append(QJsonObject{{"name", s.name}, {"prompt", s.prompt}, {"confirm", s.confirm}});
     QJsonObject fp;
     for (auto i = fingerprints.begin(); i != fingerprints.end(); ++i)
         fp[i.key()] = i.value();
@@ -44,7 +47,7 @@ QJsonObject Plan::toJson() const
             {"danger", static_cast<int>(danger)}, {"facts", fs}, {"changes", toArray(changes)},
             {"affected", toArray(affected)}, {"warnings", toArray(warnings)},
             {"blockers", toArray(blockers)}, {"steps", ss}, {"confirmPrompt", confirmPrompt},
-            {"confirmToken", confirmToken}, {"preview", preview}, {"fingerprints", fp}, {"locks", toArray(locks)},
+            {"confirmToken", confirmToken}, {"preview", preview}, {"secrets", sec}, {"fingerprints", fp}, {"locks", toArray(locks)},
             {"generation", static_cast<qint64>(generation)}, {"requestedBy", requestedBy},
             {"created", created.toString(Qt::ISODate)}};
 }
@@ -65,10 +68,12 @@ Plan Plan::fromJson(const QJsonObject &o)
     p.warnings = toList(o["warnings"]);
     p.blockers = toList(o["blockers"]);
     for (const QJsonValue &s : o["steps"].toArray())
-        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true), s["capture"].toString(), s["edit"].toObject(), s["stdinBackup"].toString(), exits(s["okExits"])});
+        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true), s["capture"].toString(), s["edit"].toObject(), s["stdinBackup"].toString(), exits(s["okExits"]), s["stdinSecret"].toString()});
     p.confirmPrompt = o["confirmPrompt"].toString();
     p.confirmToken = o["confirmToken"].toString();
     p.preview = o["preview"].toString();
+    for (const QJsonValue &s : o["secrets"].toArray())
+        p.secrets.push_back({s["name"].toString(), s["prompt"].toString(), s["confirm"].toBool()});
     const QJsonObject fp = o["fingerprints"].toObject();
     for (auto i = fp.begin(); i != fp.end(); ++i)
         p.fingerprints[i.key()] = i.value().toString();
@@ -150,6 +155,7 @@ QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
         deviceActions(t, *n, out);
         bootActions(t, *n, out);
         glabelActions(t, *n, out);
+        geliActions(t, *n, out);
         const QStringList entries = fstabOf(t, nodeId);
         const QString content = contentOf(t, nodeId);
         if (entries.isEmpty() && (!content.isEmpty() || !n->attrs.value("table").isObject())) {
@@ -223,6 +229,7 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "zfs.promote") planDatasetPromote(t, *n, p);
     else if (op == "zfs.destroy") planDatasetDestroy(t, *n, ctx, p);
     else if (op.startsWith("glabel.")) planGlabel(t, *n, op, params, p);
+    else if (op.startsWith("geli.")) planGeli(t, *n, op, params, p);
     else if (op.startsWith("vdev.")) planVdev(t, *n, op, params, p);
     else if (op.startsWith("zpool.scrub.") || op.startsWith("zpool.trim") || op == "zpool.set" || op == "zpool.upgrade")
         planPoolMaintenance(t, *n, op, params, p);
@@ -296,7 +303,7 @@ QString validatePlan(const Plan &reviewed, const Topology &fresh, const PlanCont
         return "The required commands changed after the plan was reviewed.";
     for (int i = 0; i < now.steps.size(); ++i)
         if (now.steps[i].argv != reviewed.steps[i].argv || now.steps[i].edit != reviewed.steps[i].edit
-            || now.steps[i].stdinBackup != reviewed.steps[i].stdinBackup)
+            || now.steps[i].stdinBackup != reviewed.steps[i].stdinBackup || now.steps[i].stdinSecret != reviewed.steps[i].stdinSecret)
             return "The required commands changed after the plan was reviewed.";
     return {};
 }

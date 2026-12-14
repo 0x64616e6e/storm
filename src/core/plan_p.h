@@ -97,6 +97,10 @@ inline QString inUseReasonFor(const Topology &t, const Node &n) { return inUseRe
 QStringList poolCandidates(const Topology &t);
 const Node *candidateDevice(const Topology &t, const QString &choice);
 
+// plan_geli.cpp
+void planGeli(const Topology &t, const Node &n, const QString &op, const QJsonObject &params, Plan &p);
+void geliActions(const Topology &t, const Node &n, QVector<Action> &out);
+
 // plan_glabel.cpp
 void planGlabel(const Topology &t, const Node &n, const QString &op, const QJsonObject &params, Plan &p);
 void glabelActions(const Topology &t, const Node &n, QVector<Action> &out);

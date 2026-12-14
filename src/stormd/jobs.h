@@ -30,6 +30,7 @@ struct StepRecord {
     QString out, err, error;
     QString stdinBackup;       // backup file fed to the command on stdin
     QVector<int> okExits;      // non-zero exit statuses that still count as success
+    QString stdinSecret;       // name of the secret written to the command's stdin
     QString capture, savedTo;  // stdout saved as a backup file
     QJsonObject edit;          // file edit done by stormd instead of a command
     QDateTime started, finished;
@@ -44,6 +45,9 @@ struct Job {
     QVector<StepRecord> steps;
     QString error;
     bool cancelRequested = false;
+    // Secrets supplied for this run, by name. Held in memory only until the job ends:
+    // never serialised, never journalled, and scrubbed from captured output.
+    QHash<QString, QByteArray> secrets;
 
     bool active() const { return state == "validating" || state == "running"; }
     bool done() const { return !active() && state != "queued"; }
@@ -62,7 +66,7 @@ public:
     JobManager(FreshTopology fresh, Validator validate, Journal *journal, QObject *parent = nullptr);
 
     // Returns the job id, or an empty string and *error.
-    QString submit(const Plan &plan, const QString &user, uint uid, QString *error);
+    QString submit(const Plan &plan, const QString &user, uint uid, QString *error, const QHash<QString, QString> &secrets = {});
     bool cancel(const QString &jobId, QString *error);
     void setFstabPath(const QString &path) { fstabPath_ = path; }  // for tests
     QJsonArray toJson() const;

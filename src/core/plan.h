@@ -25,6 +25,15 @@ struct Step {
     QString stdinBackup;
     // Exit statuses besides 0 that mean the step did its job (e2fsck returns 1 after repairing).
     QVector<int> okExits;
+    // Non-empty: the name of a secret (see Plan::secrets) written to the command's standard input.
+    // The secret itself is never part of a plan, a job record or the journal.
+    QString stdinSecret;
+};
+
+// Something secret a plan needs, asked for only when it is executed.
+struct SecretPrompt {
+    QString name, prompt;
+    bool confirm = false;  // a new secret: ask twice
 };
 
 struct Fact {
@@ -43,6 +52,7 @@ struct Plan {
     QVector<Step> steps;
     QString confirmPrompt, confirmToken;  // token must be typed for destructive plans
     QString preview;                      // exact text changes to configuration files, diff style
+    QVector<SecretPrompt> secrets;        // what to ask for at execution; the answers are not stored here
     QMap<QString, QString> fingerprints;  // node id -> Topology::fingerprint at planning time
     QStringList locks;                    // node ids held exclusively while running
     quint64 generation = 0;

@@ -12,6 +12,7 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -227,6 +228,47 @@ MainWindow::MainWindow(Backend *backend, QWidget *parent) : QMainWindow(parent),
         props_ = makeTable({"Property", "Effective value", "Source"});
         l->addWidget(propFilter_);
         l->addWidget(props_);
+        // Editing goes through a plan like everything else: pick a property, give a value, review.
+        auto *buttons = new QHBoxLayout;
+        auto *change = new QPushButton("Change…");
+        auto *reset = new QPushButton("Reset to inherited…");
+        auto *hint = new QLabel("Select a property. The commonly changed ones are listed first.");
+        hint->setWordWrap(true);
+        buttons->addWidget(change);
+        buttons->addWidget(reset);
+        buttons->addWidget(hint, 1);
+        l->addLayout(buttons);
+        auto selected = [this] { return props_->currentItem() ? props_->currentItem()->text(0) : QString(); };
+        auto update = [=] {
+            const PropertyInfo info = datasetPropertyInfo(selected());
+            const bool any = !selected().isEmpty();
+            change->setEnabled(any && info.editable);
+            reset->setEnabled(any && info.editable);
+            hint->setText(!any ? QStringLiteral("Select a property. The commonly changed ones are listed first.") : info.hint);
+        };
+        update();
+        connect(props_, &QTreeWidget::currentItemChanged, this, update);
+        auto edit = [=] {
+            const QString name = selected();
+            const PropertyInfo info = datasetPropertyInfo(name);
+            if (name.isEmpty() || !info.editable)
+                return;
+            const QString now = props_->currentItem()->data(1, IdRole).toString();
+            bool ok = false;
+            const QString label = QStringLiteral("%1\n\nNew value for %2:").arg(info.hint, name);
+            // A fixed set of values is offered as a list that can still be typed into (compression levels, for one).
+            const QString value = info.choices.isEmpty()
+                ? QInputDialog::getText(this, "Change property", label, QLineEdit::Normal, now, &ok)
+                : QInputDialog::getItem(this, "Change property", label, info.choices, qMax(0, info.choices.indexOf(now)), true, &ok);
+            if (ok)
+                b_->requestPlan("zfs.set", current_, {{"property", name}, {"value", value}});
+        };
+        connect(change, &QPushButton::clicked, this, edit);
+        connect(props_, &QTreeWidget::itemActivated, this, edit);
+        connect(reset, &QPushButton::clicked, this, [=] {
+            if (!selected().isEmpty())
+                b_->requestPlan("zfs.inherit", current_, {{"property", selected()}});
+        });
         connect(propFilter_, &QLineEdit::textChanged, this, [this](const QString &f) {
             for (int i = 0; i < props_->topLevelItemCount(); ++i) {
                 auto *it = props_->topLevelItem(i);
@@ -718,17 +760,36 @@ void MainWindow::showProperties(const QString &dataset, const QJsonArray &props)
     if (current_ != "dataset:" + dataset)
         return;
     props_->clear();
+    // The properties people usually change come first, in a fixed order; the rest follow as ZFS lists them.
+    const QStringList common = commonDatasetProperties();
+    QVector<QJsonObject> ordered(common.size());
+    QVector<QJsonObject> rest;
     for (const QJsonValue &v : props) {
-        const QJsonObject p = v.toObject();
+        const int at = common.indexOf(v.toObject()["property"].toString());
+        if (at >= 0)
+            ordered[at] = v.toObject();
+        else
+            rest << v.toObject();
+    }
+    ordered += rest;
+    for (const QJsonObject &p : ordered) {
+        if (p.isEmpty())
+            continue;
         QString source = p["source"].toString();
         if (source == "-") source = "read-only / not inheritable";
         else if (source == "default") source = "default (never set)";
         else if (source == "local") source = "set on this dataset";
         auto *row = addRow(props_, {p["property"].toString(), formatProperty(p["property"].toString(), p["value"].toString()), source});
+        row->setData(1, IdRole, p["value"].toString());  // the raw value, for the editor
         if (p["source"].toString() == "local") {
             QFont f = row->font(1);
             f.setBold(true);
             row->setFont(1, f);
+        }
+        if (common.contains(p["property"].toString())) {
+            QFont f = row->font(0);
+            f.setBold(true);
+            row->setFont(0, f);
         }
     }
     fitColumns(props_);

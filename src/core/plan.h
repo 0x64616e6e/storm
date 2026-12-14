@@ -23,6 +23,8 @@ struct Step {
     QJsonObject edit;
     // Non-empty: name of a file in stormd's backup directory fed to the command on stdin.
     QString stdinBackup;
+    // Exit statuses besides 0 that mean the step did its job (e2fsck returns 1 after repairing).
+    QVector<int> okExits;
 };
 
 struct Fact {

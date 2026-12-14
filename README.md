@@ -50,6 +50,7 @@ then limited and commands fail with permission errors):
 | `src/core/layout.*` | Partition layout with free space, alignment, topology warnings |
 | `src/core/plan.*` | Context-sensitive actions, plans, revalidation |
 | `src/core/plan.cpp` (`kFormats`) | The table of filesystems STORM can create |
+| `src/core/ext.*` | Which ext2/3/4 feature flags FreeBSD's driver accepts, from the kernel source |
 | `src/core/fstab.*` | `/etc/fstab` as an editable document that preserves untouched lines |
 | `src/core/capabilities.*` | Optional tools and drivers, with install hints |
 | `src/core/engine.*`, `watcher.*` | Background discovery, devd and mount-table events |
@@ -84,9 +85,11 @@ detection, warnings.
 Operations: mount, unmount, add and remove /etc/fstab entries, ZFS snapshot
 (optionally recursive), start a scrub, and partition tables: create (GPT, MBR,
 BSD), destroy, save, restore a saved one, repair a corrupt one; partitions:
-add in free space, delete, resize, change type or label; format as UFS or FAT
-(optionally mounting and adding to fstab in the same plan); swap on and off.
-ext, NTFS and exFAT formatting,
+add in free space, delete, resize, change type or label; format as UFS, FAT or
+ext2/3/4
+(optionally mounting and adding to fstab in the same plan); check, repair and
+resize ext filesystems; swap on and off.
+NTFS and exFAT,
 installing boot code and the remaining destructive operations are not implemented
 yet.
 

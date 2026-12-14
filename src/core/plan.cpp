@@ -2,6 +2,7 @@
 
 #include "capabilities.h"
 #include "format.h"
+#include "ext.h"
 #include "fstab.h"
 #include "layout.h"
 
@@ -20,13 +21,28 @@ static QStringList toList(const QJsonValue &v)
     return l;
 }
 
+static QJsonArray exits(const QVector<int> &v)
+{
+    QJsonArray a;
+    for (int i : v)
+        a.append(i);
+    return a;
+}
+static QVector<int> exits(const QJsonValue &v)
+{
+    QVector<int> out;
+    for (const QJsonValue &i : v.toArray())
+        out << i.toInt();
+    return out;
+}
+
 QJsonObject Plan::toJson() const
 {
     QJsonArray fs, ss;
     for (const Fact &f : facts)
         fs.append(QJsonArray{f.label, f.value});
     for (const Step &s : steps)
-        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}, {"capture", s.capture}, {"edit", s.edit}, {"stdinBackup", s.stdinBackup}});
+        ss.append(QJsonObject{{"description", s.description}, {"argv", toArray(s.argv)}, {"cancelSafe", s.cancelSafe}, {"capture", s.capture}, {"edit", s.edit}, {"stdinBackup", s.stdinBackup}, {"okExits", exits(s.okExits)}});
     QJsonObject fp;
     for (auto i = fingerprints.begin(); i != fingerprints.end(); ++i)
         fp[i.key()] = i.value();
@@ -55,7 +71,7 @@ Plan Plan::fromJson(const QJsonObject &o)
     p.warnings = toList(o["warnings"]);
     p.blockers = toList(o["blockers"]);
     for (const QJsonValue &s : o["steps"].toArray())
-        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true), s["capture"].toString(), s["edit"].toObject(), s["stdinBackup"].toString()});
+        p.steps.push_back({s["description"].toString(), toList(s["argv"]), s["cancelSafe"].toBool(true), s["capture"].toString(), s["edit"].toObject(), s["stdinBackup"].toString(), exits(s["okExits"])});
     p.confirmPrompt = o["confirmPrompt"].toString();
     p.confirmToken = o["confirmToken"].toString();
     p.preview = o["preview"].toString();
@@ -187,6 +203,9 @@ static QStringList inUseReasons(const Topology &t, const Node &n);
 static QString inUseReasonFor(const Topology &t, const Node &n) { return inUseReasons(t, n).value(0); }
 static void partitionActions(const Topology &t, const Node &n, QVector<Action> &out);
 static void formatActions(const Topology &t, const Node &n, QVector<Action> &out);
+static void extMountCheck(const Topology &t, const Node &n, bool readOnly, Plan &p);
+static void planExtCheck(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
+static void planExtResize(const Topology &t, const Node &n, const QJsonObject &params, Plan &p);
 
 QVector<Action> actionsFor(const Topology &t, const QString &nodeId)
 {
@@ -308,8 +327,7 @@ static void planMount(const Topology &t, const Node &n, const QJsonObject &param
     else if (ctx.dirExists && !ctx.dirExists(mp))
         p.blockers << QStringLiteral("%1 is not an existing directory. STORM does not create mount points.").arg(mp);
     if (fs == "ext2fs")
-        p.warnings << "FreeBSD's native ext2fs driver does not replay journals and refuses filesystems "
-                      "with unsupported ext4 features; the mount may fail or be read-only.";
+        extMountCheck(t, n, ro, p);
     describeBacking(t, n.id, p);
     const Node *src = t.node(n.id);
     p.facts.push_back({"Filesystem", QStringLiteral("%1 (detected via %2)").arg(fs, src->str("contentSource").isEmpty()
@@ -1094,7 +1112,7 @@ static void planFstabAdd(const Topology &t, const Node &n, const QJsonObject &pa
         p.warnings << "This is a USB device. If it is not attached at boot, startup stops in single-user mode; "
                       "add noauto or failok to the options to avoid that.";
     if (fs == "ext2fs")
-        p.warnings << "FreeBSD's native ext2fs driver does not replay journals and refuses filesystems with unsupported ext4 features.";
+        extMountCheck(t, n, e.hasOption("ro"), p);
     if (!p.blockers.isEmpty())
         return;
 
@@ -1152,6 +1170,7 @@ struct Format {
 static const Format kFormats[] = {
     {"format.ufs", "ufs", "UFS", "fs.ufs"},
     {"format.msdosfs", "msdosfs", "FAT", "fs.msdosfs"},
+    {"format.ext", "ext2fs", "ext2/3/4", "fs.ext.tools"},
 };
 
 // Empty when the capability is present; otherwise what is missing and how to get it.
@@ -1245,7 +1264,7 @@ static void planFormat(const Topology &t, const Node &n, const Format &f, const 
         }
         if (n.kind == "partition" && n.str("type") != "freebsd-ufs" && n.str("type") != "freebsd")
             p.warnings << QStringLiteral("The partition type of %1 is %2. Change it to freebsd-ufs afterwards so other tools recognise it.").arg(n.name, n.str("type"));
-    } else {
+    } else if (fs == "msdosfs") {
         static const QRegularExpression ok(QStringLiteral("^[A-Z0-9_-]{1,11}$"));
         if (!label.isEmpty() && !ok.match(label).hasMatch())
             p.blockers << "FAT labels may contain capital letters, digits, _ and - and be at most 11 characters.";
@@ -1264,6 +1283,33 @@ static void planFormat(const Topology &t, const Node &n, const Format &f, const 
         if (n.kind == "partition" && n.str("type").startsWith("freebsd"))
             p.warnings << QStringLiteral("The partition type of %1 is %2, which does not say FAT. Change it afterwards (efi for an EFI "
                                          "system partition, ms-basic-data otherwise).").arg(n.name, n.str("type"));
+    } else {
+        const QString version = params.value("version").toString(QStringLiteral("ext4"));
+        const QString features = extCreateFeatures(version);
+        static const QRegularExpression ok(QStringLiteral("^[A-Za-z0-9_.-]{1,16}$"));
+        if (features.isEmpty())
+            p.blockers << "Choose ext2, ext3 or ext4.";
+        if (!label.isEmpty() && !ok.match(label).hasMatch())
+            p.blockers << "ext labels may contain letters, digits, _ . - and be at most 16 characters.";
+        p.title.replace("ext2/3/4", features.isEmpty() ? QStringLiteral("ext") : version);
+        // -F: mke2fs would otherwise stop to ask about things this plan has already established.
+        argv << "mke2fs" << "-q" << "-F" << "-t" << version;
+        if (params.value("compatible").toBool(true)) {
+            argv << "-O" << features;
+            summary << version + ", limited to features FreeBSD mounts read-write";
+        } else {
+            summary << version + " with mke2fs's own default features";
+            p.warnings << "With mke2fs's own defaults the result can use features FreeBSD's ext2fs driver will only mount "
+                          "read-only, or not at all. STORM shows what the driver accepts once the filesystem exists.";
+        }
+        if (!label.isEmpty()) {
+            argv << "-L" << label;
+            labelPath = "/dev/ext2fs/" + label;
+        }
+        if (version != "ext2")
+            p.warnings << "FreeBSD does not use the ext journal. After a crash or power loss, check the filesystem before mounting it again.";
+        if (n.kind == "partition" && n.str("type").startsWith("freebsd"))
+            p.warnings << QStringLiteral("The partition type of %1 is %2. Change it to linux-data afterwards so other systems recognise it.").arg(n.name, n.str("type"));
     }
     argv << "/dev/" + n.name;
     if (!label.isEmpty() && t.contains("label:" + labelPath.mid(5)) && !t.above(n.id).contains("label:" + labelPath.mid(5)))
@@ -1310,6 +1356,120 @@ static void planFormat(const Topology &t, const Node &n, const Format &f, const 
     } else {
         p.changes << "/etc/fstab is not changed";
     }
+}
+
+// ---- ext2/3/4 --------------------------------------------------------------
+
+// Says what FreeBSD's driver will do with this particular ext filesystem,
+// from its feature flags when stormd could read them.
+static void extMountCheck(const Topology &t, const Node &n, bool readOnly, Plan &p)
+{
+    const Node *src = &n;
+    if (n.str("ext.native").isEmpty())
+        for (const QString &b : t.below(n.id))
+            if (!t.node(b)->str("ext.native").isEmpty())
+                src = t.node(b);
+    const QString native = src->str("ext.native");
+    if (native == "none")
+        p.blockers << src->str("ext.reason");
+    else if (native == "read-only" && !readOnly)
+        p.blockers << src->str("ext.reason") + " Mount it read-only instead.";
+    else if (native.isEmpty())
+        p.warnings << "STORM could not read this filesystem's feature flags (that needs e2fsprogs and the stormd service), so it "
+                      "cannot tell whether FreeBSD's ext2fs driver accepts it. The mount may fail or be read-only.";
+    if (src->str("ext.features").split(' ').contains("has_journal") && !readOnly)
+        p.warnings << "FreeBSD does not use the ext journal. After a crash or power loss, check the filesystem before mounting it again.";
+}
+
+static QString extToolObstacle(const Topology &t, const Node &n)
+{
+    const QString missing = missingCapability(t, "fs.ext.tools");
+    if (!missing.isEmpty())
+        return "Not available on this system. " + missing;
+    const QStringList mounted = mountsOf(t, n.id);
+    if (!mounted.isEmpty())
+        return QStringLiteral("Unmount %1 first; a mounted filesystem cannot be checked or resized safely.").arg(names(t, mounted).join(", "));
+    return {};
+}
+
+static void planExtCheck(const Topology &t, const Node &n, const QJsonObject &params, Plan &p)
+{
+    const QString mode = params.value("mode").toString(QStringLiteral("check only"));
+    p.title = QStringLiteral("%1 the ext filesystem on %2").arg(mode == "check only" ? "Check" : "Repair", n.name);
+    if (!isProvider(n) || contentOf(t, n.id) != "ext2fs") {
+        p.blockers << "There is no ext2/3/4 filesystem on this device.";
+        return;
+    }
+    const QString why = extToolObstacle(t, n);
+    if (!why.isEmpty()) {
+        p.blockers << why;
+        return;
+    }
+    const QString dev = "/dev/" + n.name;
+    if (mode == "check only") {
+        describeBacking(t, n.id, p);
+        p.changes << "Nothing is changed";
+        p.changes << "If problems are found, the job is reported as failed and its output lists them";
+        p.steps.push_back({"Check the filesystem without changing it", {"e2fsck", "-f", "-n", dev}, true});
+    } else if (mode == "repair safely") {
+        p.danger = Danger::Caution;
+        describeBacking(t, n.id, p);
+        p.blockers << inUseReasons(t, n);
+        p.changes << "Fix the problems that can be fixed without any risk to data";
+        p.changes << "Stop without changing anything further if a problem needs a decision";
+        p.steps.push_back({"Repair the filesystem (safe fixes only)", {"e2fsck", "-f", "-p", dev}, false, {}, {}, {}, {1, 2}});
+    } else if (mode == "repair everything") {
+        guardDestructive(t, n, p);
+        p.warnings << "This answers yes to every repair e2fsck proposes. Damaged files and directories can be removed or moved to lost+found.";
+        p.changes << "Repair every problem found, discarding data where that is the only way to make the filesystem consistent";
+        p.steps.push_back({"Repair the filesystem (all fixes)", {"e2fsck", "-f", "-y", dev}, false, {}, {}, {}, {1, 2}});
+    } else {
+        p.blockers << "Choose check only, repair safely or repair everything.";
+    }
+    if (!p.blockers.isEmpty()) {
+        p.steps.clear();
+        p.changes.clear();
+    }
+}
+
+static void planExtResize(const Topology &t, const Node &n, const QJsonObject &params, Plan &p)
+{
+    p.title = QStringLiteral("Resize the ext filesystem on %1").arg(n.name);
+    p.danger = Danger::Caution;
+    if (!isProvider(n) || contentOf(t, n.id) != "ext2fs") {
+        p.blockers << "There is no ext2/3/4 filesystem on this device.";
+        return;
+    }
+    const QString why = extToolObstacle(t, n);
+    if (!why.isEmpty()) {
+        p.blockers << why;
+        return;
+    }
+    describeBacking(t, n.id, p);
+    p.blockers << inUseReasons(t, n);
+    p.facts.push_back({"Size of " + n.name, humanSize(n.num("size"))});
+    const QString sizeText = params.value("size").toString().trimmed();
+    QStringList argv{"resize2fs", "/dev/" + n.name};
+    if (sizeText.isEmpty()) {
+        p.changes << QStringLiteral("Grow the filesystem to fill %1 (%2)").arg(n.name, humanSize(n.num("size")));
+    } else {
+        const qint64 bytes = parseSize(sizeText);
+        if (bytes < 0)
+            p.blockers << QStringLiteral("Give the size as a number with a unit, such as 512M or 20G, or leave it empty to fill %1.").arg(n.name);
+        else if (bytes > n.num("size"))
+            p.blockers << QStringLiteral("%1 is only %2. Grow the partition first.").arg(n.name, humanSize(n.num("size")));
+        argv << QStringLiteral("%1K").arg(bytes / 1024);
+        p.changes << QStringLiteral("Resize the filesystem to %1").arg(humanSize(bytes));
+        p.warnings << "If this makes the filesystem smaller, resize2fs moves data out of the way first and refuses if it does not fit. "
+                      "The partition itself is not resized.";
+    }
+    if (!p.blockers.isEmpty()) {
+        p.changes.clear();
+        return;
+    }
+    p.changes << "The filesystem is checked first; if it has problems that cannot be fixed safely, it is not resized";
+    p.steps.push_back({"Check the filesystem first", {"e2fsck", "-f", "-p", "/dev/" + n.name}, false, {}, {}, {}, {1, 2}});
+    p.steps.push_back({"Resize the filesystem", argv, false});
 }
 
 static QStringList activeSwap(const Topology &t, const Node &n)
@@ -1393,6 +1553,13 @@ static void formatActions(const Topology &t, const Node &n, QVector<Action> &out
     const QStringList swapping = activeSwap(t, n);
     if (!swapping.isEmpty())
         out.push_back({"swap.off", n.id, "Turn swap off", true, {}, {}});
+    if (contentOf(t, n.id) == "ext2fs") {
+        const QString why = extToolObstacle(t, n);
+        out.push_back({"ext.check", n.id, "Check or repair ext filesystem", why.isEmpty(), why,
+                       {{"mode", "What to do", "choice", "check only", {"check only", "repair safely", "repair everything"}}}});
+        out.push_back({"ext.resize", n.id, "Resize ext filesystem", why.isEmpty(), why,
+                       {{"size", QStringLiteral("New size (e.g. 20G; empty = fill %1)").arg(n.name), "string", ""}}});
+    }
     if (hasTable(n))
         return;  // format the partitions, not the device holding them
     bool solidState = false;
@@ -1408,10 +1575,14 @@ static void formatActions(const Topology &t, const Node &n, QVector<Action> &out
                       {"journal", "Soft updates journaling (recommended)", "bool", true},
                       {"softupdates", "Soft updates", "bool", true},
                       {"trim", "Enable TRIM (for SSDs)", "bool", solidState}};
-        else
+        else if (QString(f.fs) == "msdosfs")
             params = {{"label", "Label (optional, capitals and digits, up to 11)", "string", ""},
                       {"fattype", "FAT size", "choice", n.str("type") == "efi" && n.num("size") >= (qint64(64) << 20) ? "32" : "auto",
                        {"auto", "12", "16", "32"}}};
+        else
+            params = {{"label", "Label (optional, up to 16 characters)", "string", ""},
+                      {"version", "Version", "choice", "ext4", {"ext2", "ext3", "ext4"}},
+                      {"compatible", "Only use features FreeBSD can mount read-write (recommended)", "bool", true}};
         params << mountpoint << atBoot;
         out.push_back({f.op, n.id, QStringLiteral("Format as %1").arg(f.title), why.isEmpty(), why, params});
     }
@@ -1469,6 +1640,9 @@ Plan makePlan(const Topology &t, const QString &op, const QString &target,
     else if (op == "gpart.modify") planModifyPartition(t, *n, params, p);
     else if (op == "format.ufs") planFormat(t, *n, kFormats[0], params, ctx, p);
     else if (op == "format.msdosfs") planFormat(t, *n, kFormats[1], params, ctx, p);
+    else if (op == "format.ext") planFormat(t, *n, kFormats[2], params, ctx, p);
+    else if (op == "ext.check") planExtCheck(t, *n, params, p);
+    else if (op == "ext.resize") planExtResize(t, *n, params, p);
     else if (op == "swap.on") planSwapOn(t, *n, params, p);
     else if (op == "swap.off") planSwapOff(t, *n, p);
     else if (op == "fstab.add") planFstabAdd(t, *n, params, ctx, p);

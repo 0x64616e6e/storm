@@ -29,6 +29,7 @@ struct RawInputs {
     QString zfsList;
     QString camDevlist;                   // camcontrol devlist -v (empty if not permitted)
     QHash<QString, QString> fstyp;        // provider name -> fstyp(8) result
+    QHash<QString, QString> dumpe2fs;     // provider name -> `dumpe2fs -h` output, for ext filesystems
     QHash<QString, QJsonObject> health;   // disk name -> health object
     QString fstab;                        // contents of /etc/fstab
     QVector<QPair<QString, QString>> backups;  // saved partition tables: file name, contents

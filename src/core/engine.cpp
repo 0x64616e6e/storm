@@ -10,9 +10,32 @@
 
 namespace storm {
 
-Engine::Engine(QObject *parent) : QObject(parent)
+static Engine::PropertyResult queryProperties(const Topology &topology, const QString &dataset)
 {
+    Engine::PropertyResult result;
+    if (!topology.contains("dataset:" + dataset) && !topology.contains("snapshot:" + dataset)) {
+        result.error = QStringLiteral("unknown dataset %1").arg(dataset);
+        return result;
+    }
+    const RunResult r = runCommand({"zfs", "get", "-Hp", "-o", "property,value,source", "all", dataset});
+    if (!r.ok()) {
+        result.error = QString::fromUtf8(r.err).simplified();
+        return result;
+    }
+    for (const QString &line : QString::fromUtf8(r.out).split('\n', Qt::SkipEmptyParts)) {
+        const QStringList f = line.split('\t');
+        if (f.size() >= 3)
+            result.properties.append(QJsonObject{{"property", f[0]}, {"value", f[1]}, {"source", f[2]}});
+    }
+    return result;
+}
+
+Engine::Engine(QObject *parent, PropertyQuery propertyQuery) : QObject(parent), propertyQuery_(std::move(propertyQuery))
+{
+    if (!propertyQuery_)
+        propertyQuery_ = queryProperties;
     connect(&watcher_, &QFutureWatcher<Result>::finished, this, &Engine::finished);
+    connect(&propertyWatcher_, &QFutureWatcher<PropertyResult>::finished, this, &Engine::propertiesFinished);
     debounce_.setSingleShot(true);
     debounce_.setInterval(500);
     connect(&debounce_, &QTimer::timeout, this, [this] { refresh(); });
@@ -22,6 +45,8 @@ Engine::Engine(QObject *parent) : QObject(parent)
 
 Engine::~Engine()
 {
+    disconnect(&propertyWatcher_, nullptr, this, nullptr);
+    propertyWatcher_.waitForFinished();
     watcher_.waitForFinished();
 }
 
@@ -94,26 +119,30 @@ void Engine::finished()
         launch();
 }
 
-QJsonArray Engine::datasetProperties(const QString &dataset, QString *error) const
+void Engine::datasetProperties(const QString &dataset, PropertyCallback done)
 {
-    QJsonArray out;
-    if (!topology_.contains("dataset:" + dataset) && !topology_.contains("snapshot:" + dataset)) {
-        if (error)
-            *error = QStringLiteral("unknown dataset %1").arg(dataset);
-        return out;
-    }
-    const RunResult r = runCommand({"zfs", "get", "-Hp", "-o", "property,value,source", "all", dataset});
-    if (!r.ok()) {
-        if (error)
-            *error = QString::fromUtf8(r.err).simplified();
-        return out;
-    }
-    for (const QString &line : QString::fromUtf8(r.out).split('\n', Qt::SkipEmptyParts)) {
-        const QStringList f = line.split('\t');
-        if (f.size() >= 3)
-            out.append(QJsonObject{{"property", f[0]}, {"value", f[1]}, {"source", f[2]}});
-    }
-    return out;
+    propertyRequests_.push_back({dataset, std::move(done)});
+    launchProperties();
+}
+
+void Engine::launchProperties()
+{
+    if (propertiesRunning_ || propertyRequests_.isEmpty())
+        return;
+    propertiesRunning_ = true;
+    const Topology topology = topology_;
+    const QString dataset = propertyRequests_.constFirst().dataset;
+    propertyWatcher_.setFuture(QtConcurrent::run(
+        [query = propertyQuery_, topology, dataset] { return query(topology, dataset); }));
+}
+
+void Engine::propertiesFinished()
+{
+    const PropertyResult result = propertyWatcher_.result();
+    const PropertyRequest request = propertyRequests_.takeFirst();
+    propertiesRunning_ = false;
+    request.done(result);
+    launchProperties();
 }
 
 }  // namespace storm

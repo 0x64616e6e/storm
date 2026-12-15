@@ -187,12 +187,12 @@ void LocalBackend::execute(const QString &, const QString &, const QJsonObject &
 
 void LocalBackend::requestProperties(const QString &dataset)
 {
-    QString err;
-    const QJsonArray props = engine_.datasetProperties(dataset, &err);
-    if (!err.isEmpty())
-        emit failed(err);
-    else
-        emit propertiesReady(dataset, props);
+    engine_.datasetProperties(dataset, [this, dataset](const Engine::PropertyResult &result) {
+        if (!result.error.isEmpty())
+            emit failed(result.error);
+        else
+            emit propertiesReady(dataset, result.properties);
+    });
 }
 
 void RemoteBackend::cancelJob(const QString &jobId)

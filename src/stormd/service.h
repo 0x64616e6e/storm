@@ -5,6 +5,7 @@
 
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <optional>
 
 namespace storm {
 
@@ -29,11 +30,13 @@ private:
         uint uid = 0;
         QString user;
         bool canMutate = false;
+        bool propertiesPending = false;
         QByteArray buffer;
     };
     void accept();
     void read(QLocalSocket *s);
-    QJsonObject handle(Client &c, const QString &method, const QJsonObject &params, QJsonObject *error);
+    std::optional<QJsonObject> handle(QLocalSocket *s, Client &c, const QJsonValue &requestId,
+                                      const QString &method, const QJsonObject &params, QJsonObject *error);
     void broadcast(const QString &event, const QJsonObject &data);
     bool mayMutate(uint uid) const;
 

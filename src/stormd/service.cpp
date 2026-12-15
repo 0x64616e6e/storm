@@ -5,6 +5,7 @@
 
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QPointer>
 #include <QUuid>
 
 #include <sys/types.h>
@@ -146,9 +147,16 @@ void Service::read(QLocalSocket *s)
         } else if (req.value("v").toInt() != kProtocolVersion) {
             error = {{"code", "protocol"}, {"message", QStringLiteral("unsupported protocol version; this stormd speaks v%1").arg(kProtocolVersion)}};
         } else {
-            const QJsonObject result = handle(*it, req.value("method").toString(), req.value("params").toObject(), &error);
+            const std::optional<QJsonObject> result = handle(s, *it, req.value("id"), req.value("method").toString(),
+                                                              req.value("params").toObject(), &error);
+            if (!result) {
+                it = clients_.find(s);
+                if (it == clients_.end())
+                    return;
+                continue;
+            }
             if (error.isEmpty())
-                reply.insert("result", result);
+                reply.insert("result", *result);
         }
         if (!error.isEmpty())
             reply.insert("error", error);
@@ -167,30 +175,48 @@ void Service::broadcast(const QString &event, const QJsonObject &data)
         it.key()->write(line);
 }
 
-QJsonObject Service::handle(Client &c, const QString &method, const QJsonObject &params, QJsonObject *error)
+std::optional<QJsonObject> Service::handle(QLocalSocket *s, Client &c, const QJsonValue &requestId,
+                                           const QString &method, const QJsonObject &params, QJsonObject *error)
 {
     auto fail = [&](const char *code, const QString &message) {
         *error = QJsonObject{{"code", code}, {"message", message}};
         return QJsonObject();
     };
     if (method == "hello")
-        return {{"protocol", kProtocolVersion}, {"user", c.user}, {"canMutate", c.canMutate},
+        return QJsonObject{{"protocol", kProtocolVersion}, {"user", c.user}, {"canMutate", c.canMutate},
                 {"daemonPrivileged", geteuid() == 0}, {"ready", engine_->ready()},
                 {"generation", static_cast<qint64>(engine_->generation())}};
     if (!engine_->ready())
         return fail("starting", "stormd is still running its first discovery pass");
     if (method == "topology.get")
-        return {{"generation", static_cast<qint64>(engine_->generation())}, {"topology", engine_->topology().toJson()}};
+        return QJsonObject{{"generation", static_cast<qint64>(engine_->generation())}, {"topology", engine_->topology().toJson()}};
     if (method == "capabilities.get")
-        return {{"capabilities", engine_->capabilities()}};
+        return QJsonObject{{"capabilities", engine_->capabilities()}};
     if (method == "jobs.list")
-        return {{"jobs", jobs_->toJson()}};
+        return QJsonObject{{"jobs", jobs_->toJson()}};
     if (method == "zfs.properties") {
-        QString err;
-        const QJsonArray props = engine_->datasetProperties(params.value("dataset").toString(), &err);
-        if (!err.isEmpty())
-            return fail("failed", err);
-        return {{"dataset", params.value("dataset")}, {"properties", props}};
+        if (c.propertiesPending)
+            return fail("busy", "a ZFS property query is already in progress on this connection");
+        c.propertiesPending = true;
+        const QString dataset = params.value("dataset").toString();
+        QPointer<Service> self(this);
+        QPointer<QLocalSocket> socket(s);
+        engine_->datasetProperties(dataset, [self, socket, requestId, dataset](const Engine::PropertyResult &result) {
+            if (!self || !socket)
+                return;
+            auto it = self->clients_.find(socket.data());
+            if (it == self->clients_.end())
+                return;
+            it->propertiesPending = false;
+            QJsonObject reply{{"v", kProtocolVersion}, {"id", requestId}};
+            if (result.error.isEmpty()) {
+                reply.insert("result", QJsonObject{{"dataset", dataset}, {"properties", result.properties}});
+            } else {
+                reply.insert("error", QJsonObject{{"code", "failed"}, {"message", result.error}});
+            }
+            socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+        });
+        return std::nullopt;
     }
     if (method == "plan.create") {
         PlanContext ctx;
@@ -208,13 +234,13 @@ QJsonObject Service::handle(Client &c, const QString &method, const QJsonObject 
         for (auto it = plans_.begin(); it != plans_.end();)
             it = it->created < cutoff ? plans_.erase(it) : std::next(it);
         plans_.insert(p.id, p);
-        return {{"plan", p.toJson()}};
+        return QJsonObject{{"plan", p.toJson()}};
     }
     if (method == "audit.list") {
         // The journal records every command and its output; it is for administrators.
         if (!c.canMutate)
             return fail("forbidden", QStringLiteral("user %1 is not authorised to read the audit journal").arg(c.user));
-        return {{"records", jobs_->history(qBound(1, params.value("limit").toInt(200), 1000))}};
+        return QJsonObject{{"records", jobs_->history(qBound(1, params.value("limit").toInt(200), 1000))}};
     }
     if (method == "plan.execute" || method == "jobs.cancel") {
         if (!c.canMutate)
@@ -223,7 +249,7 @@ QJsonObject Service::handle(Client &c, const QString &method, const QJsonObject 
             QString err;
             if (!jobs_->cancel(params.value("job").toString(), &err))
                 return fail("failed", err);
-            return {{"cancelled", true}};
+            return QJsonObject{{"cancelled", true}};
         }
         // Only a plan this daemon produced can run; the client sends an id, not commands.
         const Plan p = plans_.take(params.value("plan").toString());
@@ -242,7 +268,7 @@ QJsonObject Service::handle(Client &c, const QString &method, const QJsonObject 
         const QString job = jobs_->submit(p, c.user, c.uid, &err, secrets);
         if (job.isEmpty())
             return fail("failed", err);
-        return {{"job", job}};
+        return QJsonObject{{"job", job}};
     }
     return fail("unknown-method", QStringLiteral("unknown method '%1'").arg(method));
 }

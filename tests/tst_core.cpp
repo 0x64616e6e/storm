@@ -1,6 +1,4 @@
-// Tests for the pure parts of STORM: topology construction from captured
-// inputs, layout, warnings, planning, validation, and the job runner (which
-// only ever runs /bin/echo, /usr/bin/false and /bin/sleep here).
+// Tests for topology construction, planning, the socket service, and jobs.
 #include "core/build.h"
 #include "core/ext.h"
 #include "core/fstab.h"
@@ -13,6 +11,8 @@
 
 #include <QFile>
 #include <QJsonDocument>
+#include <QScopeGuard>
+#include <QSemaphore>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -156,8 +156,9 @@ struct ServiceFixture {
     JobManager jobs;
     Service service;
 
-    explicit ServiceFixture(int planLifetimeSecs = 600)
-        : journal(dir.filePath("audit.jsonl")),
+    explicit ServiceFixture(int planLifetimeSecs = 600, Engine::PropertyQuery propertyQuery = {})
+        : engine(nullptr, std::move(propertyQuery)),
+          journal(dir.filePath("audit.jsonl")),
           jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
                [](const Plan &, const Topology &) { return QString(); }, &journal),
           service(&engine, &jobs, serviceOptions(dir.filePath("stormd.sock"), planLifetimeSecs)) {}
@@ -3198,6 +3199,63 @@ private slots:
         QTest::qWait(1100);
         response = QJsonDocument::fromJson(exchange(expiringSocket, rpcRequest(2, "plan.execute", {{"plan", expiringId}}) + '\n')).object();
         QCOMPARE(response["error"].toObject()["code"].toString(), QString("expired"));
+    }
+
+    void servicePropertyQueriesAreAsyncAndBounded()
+    {
+        QSemaphore started, release;
+        const auto releaseOnExit = qScopeGuard([&] { release.release(); });
+        Engine::PropertyQuery slow = [&](const Topology &, const QString &) {
+            started.release();
+            release.acquire();
+            return Engine::PropertyResult{QJsonArray{QJsonObject{
+                {"property", "compression"}, {"value", "lz4"}, {"source", "local"}}}, {}};
+        };
+        ServiceFixture f(600, slow);
+        f.engine.start(false);
+        QTRY_VERIFY_WITH_TIMEOUT(f.engine.ready(), 10000);
+        QString err;
+        QVERIFY2(f.service.listen(&err), qPrintable(err));
+        QLocalSocket socket;
+        socket.connectToServer(f.dir.filePath("stormd.sock"));
+        QTRY_COMPARE(socket.state(), QLocalSocket::ConnectedState);
+        const QJsonObject params{{"dataset", "test/slow"}};
+
+        socket.write(rpcRequest(1, "zfs.properties", params) + '\n');
+        const bool began = QTest::qWaitFor([&] { return started.tryAcquire(); }, 2000);
+        if (!began) {
+            qDebug() << "Property query response:" << socket.readAll();
+            release.release();
+        }
+        QVERIFY(began);
+        QJsonObject response = QJsonDocument::fromJson(
+            exchange(socket, rpcRequest(2, "zfs.properties", params) + '\n')).object();
+        QCOMPARE(response["id"].toInt(), 2);
+        QCOMPARE(response["error"].toObject()["code"].toString(), QString("busy"));
+
+        response = QJsonDocument::fromJson(exchange(socket, helloRequest(3) + '\n')).object();
+        QCOMPARE(response["id"].toInt(), 3);
+        QVERIFY(response.contains("result"));
+        release.release();
+        response = QJsonDocument::fromJson(readLine(socket)).object();
+        QCOMPARE(response["id"].toInt(), 1);
+        QCOMPARE(response["result"].toObject()["properties"].toArray().size(), 1);
+
+        socket.write(rpcRequest(4, "zfs.properties", params) + '\n');
+        const bool restarted = QTest::qWaitFor([&] { return started.tryAcquire(); }, 2000);
+        if (!restarted)
+            release.release();
+        QVERIFY(restarted);
+        socket.abort();
+        QTest::qWait(50);
+        release.release();
+
+        QLocalSocket other;
+        other.connectToServer(f.dir.filePath("stormd.sock"));
+        QTRY_COMPARE(other.state(), QLocalSocket::ConnectedState);
+        response = QJsonDocument::fromJson(exchange(other, helloRequest(5) + '\n')).object();
+        QCOMPARE(response["id"].toInt(), 5);
+        QVERIFY(response.contains("result"));
     }
 
     // ---- Job runner ----

@@ -16,7 +16,14 @@ namespace storm {
 class Engine : public QObject {
     Q_OBJECT
 public:
-    explicit Engine(QObject *parent = nullptr);
+    struct PropertyResult {
+        QJsonArray properties;
+        QString error;
+    };
+    using PropertyQuery = std::function<PropertyResult(const Topology &, const QString &)>;
+    using PropertyCallback = std::function<void(const PropertyResult &)>;
+
+    explicit Engine(QObject *parent = nullptr, PropertyQuery propertyQuery = {});
     ~Engine() override;
 
     void start(bool watchSystem = true);
@@ -33,8 +40,8 @@ public:
     void refreshThen(std::function<void()> done);
 
     // zfs get all, as [{property, value, source}]. The dataset must exist in
-    // the current topology.
-    QJsonArray datasetProperties(const QString &dataset, QString *error) const;
+    // the current topology. Queries run one at a time on a worker thread.
+    void datasetProperties(const QString &dataset, PropertyCallback done);
 
 signals:
     void topologyChanged();  // contents differ from the previous generation
@@ -45,8 +52,14 @@ private:
         Topology topology;
         QJsonArray capabilities;
     };
+    struct PropertyRequest {
+        QString dataset;
+        PropertyCallback done;
+    };
     void launch();
     void finished();
+    void launchProperties();
+    void propertiesFinished();
 
     Collector collector_;
     Topology topology_;
@@ -56,6 +69,10 @@ private:
     QFutureWatcher<Result> watcher_;
     bool running_ = false, pending_ = false, dropCaches_ = false;
     QVector<std::function<void()>> current_, next_;
+    PropertyQuery propertyQuery_;
+    QVector<PropertyRequest> propertyRequests_;
+    QFutureWatcher<PropertyResult> propertyWatcher_;
+    bool propertiesRunning_ = false;
     QTimer debounce_, poll_;
 };
 

@@ -7,7 +7,9 @@
 #include "core/holders.h"
 #include "core/layout.h"
 #include "core/plan.h"
+#include "core/protocol.h"
 #include "stormd/jobs.h"
+#include "stormd/service.h"
 
 #include <QFile>
 #include <QJsonDocument>
@@ -137,6 +139,55 @@ PlanContext ctx()
     PlanContext c;
     c.dirExists = [](const QString &p) { return p == "/mnt" || p == "/media/stick"; };
     return c;
+}
+
+ServiceOptions serviceOptions(const QString &path, int planLifetimeSecs = 600)
+{
+    ServiceOptions opts;
+    opts.socketPath = path;
+    opts.planLifetimeSecs = planLifetimeSecs;
+    return opts;
+}
+
+struct ServiceFixture {
+    QTemporaryDir dir;
+    Engine engine;
+    Journal journal;
+    JobManager jobs;
+    Service service;
+
+    explicit ServiceFixture(int planLifetimeSecs = 600)
+        : journal(dir.filePath("audit.jsonl")),
+          jobs([](std::function<void(const Topology &)> cb) { cb(Topology()); },
+               [](const Plan &, const Topology &) { return QString(); }, &journal),
+          service(&engine, &jobs, serviceOptions(dir.filePath("stormd.sock"), planLifetimeSecs)) {}
+};
+
+QByteArray rpcRequest(int id, const QString &method, const QJsonObject &params = {}, int version = kProtocolVersion)
+{
+    return QJsonDocument(QJsonObject{{"v", version}, {"id", id}, {"method", method}, {"params", params}})
+        .toJson(QJsonDocument::Compact);
+}
+
+QByteArray helloRequest(int id, int version = kProtocolVersion)
+{
+    return rpcRequest(id, "hello", {}, version);
+}
+
+QByteArray readLine(QLocalSocket &socket)
+{
+    QByteArray response;
+    for (int elapsed = 0; !response.contains('\n') && elapsed < 2000; elapsed += 10) {
+        QTest::qWait(10);
+        response += socket.readAll();
+    }
+    return response;
+}
+
+QByteArray exchange(QLocalSocket &socket, const QByteArray &request)
+{
+    socket.write(request);
+    return readLine(socket);
 }
 
 }  // namespace
@@ -3063,6 +3114,90 @@ private slots:
         QTRY_COMPARE(jobs.job(bad)->state, QString("failed"));
         QVERIFY(jobs.job(bad)->error.contains("Nothing has been changed"));
         QVERIFY(!jobs.job(bad)->steps[1].ran);
+    }
+
+    // ---- Socket service ----
+
+    void serviceProtocolAndRequestLimits()
+    {
+        ServiceFixture f;
+        QString err;
+        QVERIFY2(f.service.listen(&err), qPrintable(err));
+        QLocalSocket socket;
+        socket.connectToServer(f.dir.filePath("stormd.sock"));
+        QTRY_COMPARE(socket.state(), QLocalSocket::ConnectedState);
+
+        QJsonObject response = QJsonDocument::fromJson(exchange(socket, "{not json}\n")).object();
+        QCOMPARE(response["error"].toObject()["code"].toString(), QString("protocol"));
+        QCOMPARE(response["error"].toObject()["message"].toString(), QString("request is not a valid JSON object"));
+        response = QJsonDocument::fromJson(exchange(socket, "[]\n")).object();
+        QCOMPARE(response["error"].toObject()["message"].toString(), QString("request is not a valid JSON object"));
+
+        response = QJsonDocument::fromJson(exchange(socket, helloRequest(1, 2) + '\n')).object();
+        QCOMPARE(response["error"].toObject()["code"].toString(), QString("protocol"));
+        QVERIFY(response["error"].toObject()["message"].toString().contains("speaks v1"));
+
+        response = QJsonDocument::fromJson(exchange(socket, helloRequest(2) + '\n')).object();
+        QCOMPARE(response["id"].toInt(), 2);
+        const QJsonObject hello = response["result"].toObject();
+        QCOMPARE(hello["protocol"].toInt(), kProtocolVersion);
+        QVERIFY(!hello["user"].toString().isEmpty());
+        QVERIFY(hello["canMutate"].toBool());  // the peer is the daemon's own user
+
+        const QByteArray fragmented = helloRequest(3) + '\n';
+        socket.write(fragmented.left(7));
+        QTest::qWait(20);
+        socket.write(fragmented.mid(7));
+        response = QJsonDocument::fromJson(readLine(socket)).object();
+        QCOMPARE(response["id"].toInt(), 3);
+
+        const QByteArray prefix = "{\"v\":1,\"id\":4,\"method\":\"hello\",\"params\":{\"padding\":\"";
+        const QByteArray suffix = "\"}}\n";
+        const qsizetype padding = kMaxRequestBytes + 1 - prefix.size() - suffix.size();
+        const QByteArray exact = prefix + QByteArray(padding, 'x') + suffix;
+        QCOMPARE(exact.size(), static_cast<qsizetype>(kMaxRequestBytes + 1));
+        response = QJsonDocument::fromJson(exchange(socket, exact)).object();
+        QCOMPARE(response["id"].toInt(), 4);
+        QVERIFY(response.contains("result"));
+
+        socket.write(QByteArray(kMaxRequestBytes + 1, 'x') + '\n');
+        QTRY_VERIFY_WITH_TIMEOUT(socket.state() == QLocalSocket::UnconnectedState, 2000);
+    }
+
+    void servicePlansExpireAndAreSingleUse()
+    {
+        ServiceFixture singleUse;
+        singleUse.engine.start(false);
+        QTRY_VERIFY_WITH_TIMEOUT(singleUse.engine.ready(), 10000);
+        QString err;
+        QVERIFY2(singleUse.service.listen(&err), qPrintable(err));
+        QLocalSocket socket;
+        socket.connectToServer(singleUse.dir.filePath("stormd.sock"));
+        QTRY_COMPARE(socket.state(), QLocalSocket::ConnectedState);
+
+        const QJsonObject create{{"op", "test.invalid"}, {"target", "disk:missing"}, {"params", QJsonObject{}}};
+        QJsonObject response = QJsonDocument::fromJson(exchange(socket, rpcRequest(1, "plan.create", create) + '\n')).object();
+        const QString planId = response["result"].toObject()["plan"].toObject()["id"].toString();
+        QVERIFY(!planId.isEmpty());
+
+        response = QJsonDocument::fromJson(exchange(socket, rpcRequest(2, "plan.execute", {{"plan", planId}}) + '\n')).object();
+        QCOMPARE(response["error"].toObject()["code"].toString(), QString("blocked"));
+        response = QJsonDocument::fromJson(exchange(socket, rpcRequest(3, "plan.execute", {{"plan", planId}}) + '\n')).object();
+        QCOMPARE(response["error"].toObject()["code"].toString(), QString("expired"));
+
+        ServiceFixture expired(0);
+        expired.engine.start(false);
+        QTRY_VERIFY_WITH_TIMEOUT(expired.engine.ready(), 10000);
+        QVERIFY2(expired.service.listen(&err), qPrintable(err));
+        QLocalSocket expiringSocket;
+        expiringSocket.connectToServer(expired.dir.filePath("stormd.sock"));
+        QTRY_COMPARE(expiringSocket.state(), QLocalSocket::ConnectedState);
+        response = QJsonDocument::fromJson(exchange(expiringSocket, rpcRequest(1, "plan.create", create) + '\n')).object();
+        const QString expiringId = response["result"].toObject()["plan"].toObject()["id"].toString();
+        QVERIFY(!expiringId.isEmpty());
+        QTest::qWait(1100);
+        response = QJsonDocument::fromJson(exchange(expiringSocket, rpcRequest(2, "plan.execute", {{"plan", expiringId}}) + '\n')).object();
+        QCOMPARE(response["error"].toObject()["code"].toString(), QString("expired"));
     }
 
     // ---- Job runner ----

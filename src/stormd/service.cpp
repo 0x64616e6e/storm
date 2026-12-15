@@ -16,8 +16,6 @@
 
 namespace storm {
 
-static const int kPlanLifetimeSecs = 600;
-
 Service::Service(Engine *engine, JobManager *jobs, const ServiceOptions &opts, QObject *parent)
     : QObject(parent), engine_(engine), jobs_(jobs), opts_(opts)
 {
@@ -26,6 +24,12 @@ Service::Service(Engine *engine, JobManager *jobs, const ServiceOptions &opts, Q
         broadcast("topology.changed", {{"generation", static_cast<qint64>(engine_->generation())}});
     });
     connect(jobs_, &JobManager::changed, this, [this] { broadcast("jobs.changed", {}); });
+}
+
+Service::~Service()
+{
+    for (QLocalSocket *s : clients_.keys())
+        disconnect(s, nullptr, this, nullptr);
 }
 
 bool Service::listen(QString *error)
@@ -126,12 +130,20 @@ void Service::read(QLocalSocket *s)
                 s->abort();
             return;
         }
+        if (nl > kMaxRequestBytes) {
+            s->abort();
+            return;
+        }
         const QByteArray line = it->buffer.left(nl);
         it->buffer.remove(0, nl + 1);
-        const QJsonObject req = QJsonDocument::fromJson(line).object();
+        QJsonParseError parseError;
+        const QJsonDocument doc = QJsonDocument::fromJson(line, &parseError);
+        const QJsonObject req = doc.object();
         QJsonObject reply{{"v", kProtocolVersion}, {"id", req.value("id")}};
         QJsonObject error;
-        if (req.value("v").toInt() != kProtocolVersion) {
+        if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+            error = {{"code", "protocol"}, {"message", "request is not a valid JSON object"}};
+        } else if (req.value("v").toInt() != kProtocolVersion) {
             error = {{"code", "protocol"}, {"message", QStringLiteral("unsupported protocol version; this stormd speaks v%1").arg(kProtocolVersion)}};
         } else {
             const QJsonObject result = handle(*it, req.value("method").toString(), req.value("params").toObject(), &error);
@@ -192,7 +204,7 @@ QJsonObject Service::handle(Client &c, const QString &method, const QJsonObject 
         p.created = QDateTime::currentDateTimeUtc();
         if (!c.canMutate)
             p.warnings << QStringLiteral("User %1 is not authorised to execute plans on this system.").arg(c.user);
-        const QDateTime cutoff = p.created.addSecs(-kPlanLifetimeSecs);
+        const QDateTime cutoff = p.created.addSecs(-opts_.planLifetimeSecs);
         for (auto it = plans_.begin(); it != plans_.end();)
             it = it->created < cutoff ? plans_.erase(it) : std::next(it);
         plans_.insert(p.id, p);
@@ -215,7 +227,7 @@ QJsonObject Service::handle(Client &c, const QString &method, const QJsonObject 
         }
         // Only a plan this daemon produced can run; the client sends an id, not commands.
         const Plan p = plans_.take(params.value("plan").toString());
-        if (p.id.isEmpty() || p.created.secsTo(QDateTime::currentDateTimeUtc()) > kPlanLifetimeSecs)
+        if (p.id.isEmpty() || p.created.secsTo(QDateTime::currentDateTimeUtc()) > opts_.planLifetimeSecs)
             return fail("expired", "this plan has expired or was already used; review a new one");
         if (!p.executable())
             return fail("blocked", p.blockers.join(' '));

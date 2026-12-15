@@ -12,6 +12,7 @@ struct ServiceOptions {
     QString socketPath;
     QString readGroup;   // group allowed to connect (besides root); empty: owner only
     QString adminGroup;  // group allowed to execute plans (besides root); empty: nobody else
+    int planLifetimeSecs = 600;
 };
 
 // The privileged side of the protocol. Authorization is decided here from the
@@ -20,6 +21,7 @@ class Service : public QObject {
     Q_OBJECT
 public:
     Service(Engine *engine, JobManager *jobs, const ServiceOptions &opts, QObject *parent = nullptr);
+    ~Service() override;
     bool listen(QString *error);
 
 private:
